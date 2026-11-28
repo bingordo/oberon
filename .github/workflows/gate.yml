@@ -7,7 +7,19 @@ name: gate
 
 on:
   push:
+    branches: [main]
+    paths:
+      - 'oberon/**'
+      - '.github/workflows/gate.yml'
   pull_request:
+    paths:
+      - 'oberon/**'
+      - '.github/workflows/gate.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: gate-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   gate:
@@ -17,6 +29,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: oberon -> target
       - name: build (the suites drive target/debug/obc and obgen)
         run: cargo build --manifest-path oberon/Cargo.toml
       - name: unit tests
