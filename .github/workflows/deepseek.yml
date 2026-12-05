@@ -112,7 +112,7 @@ jobs:
               return (all(p and p not in (".", "..") and not p.startswith(".") and not forbidden.search(p)
                           for p in parts)
                       and (path == "AGENTS.md" or
-                           (parts[0] in ("crates", "tests", "examples", "src", "cpp", "runtime", "schema", "oberon", "tools")
+                           (parts[0] in ("crates", "tests", "examples", "src", "cpp", "runtime", "schema", "oberon", "tools", "vendor")
                             and path.endswith((".rs", ".c", ".h", ".cpp", ".hpp", ".cc", ".hh", ".cxx", ".hxx", ".r", ".mod", ".ob", ".obn", ".oberon", ".lalrpop", ".g", ".y", ".l", ".py", ".proto", ".inc")))))
           
           patterns = [
@@ -132,7 +132,11 @@ jobs:
           # A truncated tree is an explicit failure, never silently reviewed as complete.
           trees = {}
           root = f"https://api.github.com/repos/{repo}/git"
-          for revision, sha in (("base", base), ("head", head)):
+          comparison = json.loads(request("GitHub: resolve merge base", f"https://api.github.com/repos/{repo}/compare/{base}...{head}?per_page=1", gh_token, limit=16000000))
+          merge_base = comparison["merge_base_commit"]["sha"]
+          if not re.fullmatch(r"[0-9a-f]{40}", merge_base):
+              raise SystemExit("Invalid merge base")
+          for revision, sha in (("base", merge_base), ("head", head)):
               commit = json.loads(request("GitHub: resolve pinned commit", root + "/commits/" + sha, gh_token))
               tree_sha = commit["tree"]["sha"]
               if commit["sha"] != sha or not re.fullmatch(r"[0-9a-f]{40}", tree_sha):
@@ -185,6 +189,13 @@ jobs:
               lines = value.splitlines()
               return "\n".join(f"{i+1}: {lines[i]}" for i in range(start-1, min(end, len(lines))))
           
+          def bounded(value, limit=12000):
+              if len(value) <= limit:
+                  return value
+              suffix = "\nOutput truncated; request narrower ranges or search. Results incomplete."
+              prefix = value[:limit-len(suffix)]
+              return prefix.rsplit("\n", 1)[0] + suffix if "\n" in prefix else suffix.strip()
+
           def tool(name, args):
               if not isinstance(args, dict):
                   return "Invalid arguments."
@@ -197,7 +208,7 @@ jobs:
               if not isinstance(query, str) or not 2 <= len(query) <= 160 or "\n" in query or "\0" in query:
                   return "Invalid query."
               if name == "list_files":
-                  return "\n".join(p for p in sorted(trees[revision]) if query.lower() in p.lower())[:12000]
+                  return "\n".join(p for p in sorted(trees[revision]) if query.lower() in p.lower())
               if name == "search_code":
                   result = []
                   prefix = args.get("path_prefix", "")
@@ -273,7 +284,10 @@ jobs:
                   reply = json.loads(request("DeepSeek: chat completion", "https://api.deepseek.com/chat/completions", chat_token, data=payload))
               finally:
                   deadline = overall_deadline
-              message = reply["choices"][0]["message"]
+              choice = reply["choices"][0]
+              if choice.get("finish_reason") not in ("stop", "tool_calls"):
+                  raise SystemExit("Incomplete reviewer response")
+              message = choice["message"]
               requested = message.get("tool_calls") or []
               if not requested:
                   review = message.get("content")
@@ -291,7 +305,7 @@ jobs:
                   except (ValueError, KeyError, TypeError):
                       value = "Invalid or oversized repository read."
                   print("Repository tool:", name if name in ("list_files", "search_code", "read_file") else "unknown")
-                  messages.append({"role": "tool", "tool_call_id": call["id"], "content": safe_context(value)[:12000]})
+                  messages.append({"role": "tool", "tool_call_id": call["id"], "content": safe_context(bounded(value))})
           else:
               raise SystemExit("Review did not finish")
           print("Repository tool calls:", calls)
@@ -304,10 +318,12 @@ jobs:
               raise SystemExit("PR head changed during review")
           # Advisory only. Never approve or request changes automatically.
           # Neutralize mentions and HTML in model-generated content.
+          if len(review) > 20000:
+              raise SystemExit("Review too long to publish without losing findings")
           review = review.replace("@", "@\u200b").replace("<", "&lt;").replace(">", "&gt;")
           request("GitHub: publish PR review", url + "/reviews", gh_token, data={
               "commit_id": head, "event": "COMMENT",
-              "body": "### DeepSeek advisory review\n\n" + review[:20000],
+              "body": "### DeepSeek advisory review\n\n" + review,
           })
           print("DeepSeek advisory review submitted for " + head)
           PY
