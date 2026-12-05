@@ -103,8 +103,9 @@ jobs:
           # Never expose either credential, even if accidentally present in a diff.
           if any(token in diff for token in (chat_token, gh_token)):
               raise SystemExit("Credential detected in diff")
-          # Explicit source disclosure policy: only compiler code/tests and AGENTS.md.
-          # No configuration files, hidden directories, arbitrary docs or credentials.
+          # These repositories are public. Review the entire public PR diff (including CI and docs).
+          # Restrict supplementary repository exploration to compiler sources and policy.
+          # The allowlist is not a restriction on the public patch itself.
           def allowed(path):
               parts = path.split("/")
               forbidden = re.compile(r"(?i)(secret|credential|password|private[_-]?key|token[_-]?store)")
@@ -112,7 +113,7 @@ jobs:
                           for p in parts)
                       and (path == "AGENTS.md" or
                            (parts[0] in ("crates", "tests", "examples", "src", "cpp", "runtime", "schema", "oberon", "tools")
-                            and path.endswith((".rs", ".c", ".h", ".cpp", ".hpp", ".cc", ".hh", ".cxx", ".hxx", ".r", ".mod", ".ob", ".obn", ".oberon", ".lalrpop", ".g", ".y", ".l", ".py", ".proto")))))
+                            and path.endswith((".rs", ".c", ".h", ".cpp", ".hpp", ".cc", ".hh", ".cxx", ".hxx", ".r", ".mod", ".ob", ".obn", ".oberon", ".lalrpop", ".g", ".y", ".l", ".py", ".proto", ".inc")))))
           
           patterns = [
               r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
