@@ -5,15 +5,12 @@ unit per Oberon module, compiled by the host `cc`. The language follows the repo
 *The Programming Language Oberon*, N. Wirth, revision 1.10.2013 / 3.5.2016,
 plus the small, explicitly-listed extension set the plan keeps.
 
-`books/` holds the reference material the design cites (the report and the
-compiler textbooks). It is not part of the repository: see `.gitignore`.
-
 ## Layout
 
 | path | what |
 |---|---|
 | `oberon/DESIGN.md` | the detailed grammar, check catalogue, code generation rules, risks and design decisions |
-| `oberon/REFERENCE.md` | the `obc`, `oberon-front` and `obgen` command-line options and the supported Oberon language |
+| `oberon/REFERENCE.md` | the command-line options and the supported Oberon language |
 | `oberon/PLAN.md` | the backlog, item by item, with the evidence each item rests on |
 | `oberon/crates/` | the compiler, split by phase (DESIGN section 2): `syntax` (lexer, LALRPOP grammar, AST, diagnostics), `sema` (resolver, checker, constant folder), `cgen` (the C back end), `clif` (the Cranelift back end), and `obc` (the facade plus the `oberon-front`, `obc` and `obgen` binaries) |
 | `oberon/golden/` | the report's own procedures hand-lowered to C, a two-module link model, and the constant table the folder is diffed against, all compiled against the runtime the compiler emits and run plain and under ASan/UBSan |
@@ -22,38 +19,19 @@ compiler textbooks). It is not part of the repository: see `.gitignore`.
 | `oberon/lib/` | modules a build puts on its search path rather than ones the compiler knows: `Out` in the shape programs written elsewhere expect, with `Args` (the host's arguments) written by the driver as an interface over the runtime |
 | `oberon/fuzz/` | random Oberon programs that know what they must compute, used as a self-checking oracle (`crates/obc/src/bin/obgen.rs`) |
 
-## Build
+## Build and test
 
-```
-cargo build --manifest-path oberon/Cargo.toml      # the compiler (needs a network-free lalrpop)
-cargo test  --manifest-path oberon/Cargo.toml      # 82 unit tests
-```
-
-## Gate
-
-Every change keeps these green (PLAN.md's preamble is the same list):
-
-```
+```sh
+cargo build --manifest-path oberon/Cargo.toml
 cargo test --manifest-path oberon/Cargo.toml
-bash oberon/golden/run.sh      # 67 cases, plain and under ASan/UBSan
-bash oberon/csmoke/run.sh      # 88 C-level checks
-bash oberon/e2e/run.sh         # 152 end-to-end checks through the driver
-bash oberon/fuzz/run.sh        # 86 generated programs in seven blocks, on either back end
-cargo clippy --all-targets --manifest-path oberon/Cargo.toml -- -D warnings
+bash oberon/golden/run.sh
+bash oberon/csmoke/run.sh
+bash oberon/e2e/run.sh
+bash oberon/fuzz/run.sh
+cargo clippy --all-targets --manifest-path oberon/Cargo.toml
 ```
 
-That list is what CI runs (`.github/workflows/gate.yml`), on a clean checkout.
-
-`bash oberon/fuzz/run.sh` runs `oberon/fuzz/regressions.txt`, every seed that once
-found a defect, with its reason for inclusion, as a value oracle and a trap
-oracle, against the collector with a collection forced on every allocation, and in
-the `-Odialect=lower` dialect; then a coverage block and an adversarial one, where
-each program ends in a deliberate violation and the run must produce the exact trap
-line, source byte included. `SEEDS`/`BASE`/`COVER`/`ADVCOVER`/`SAN` select other runs,
-and `BACKEND=clif` runs the corpus, and the `e2e` suite, against the Cranelift back end
-instead of the C one; `OB_GC_LIMIT`/`OB_GC_STRESS` exercise the collector with a
-bounded heap or on every allocation. A seed reproduces a random program exactly, together with the values it must
-compute, so the list is a regression suite rather than a memory of one.
+See [PLAN.md](oberon/PLAN.md) and the [CI workflow](.github/workflows/gate.yml) for regression requirements. Use `BACKEND=clif` for reference-backend execution, and consult the fuzz runner for seed and collector-stress options.
 
 ## Using it
 
