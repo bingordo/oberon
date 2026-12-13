@@ -2,7 +2,7 @@
 //! Storage identities and authoritative field offsets come from source sema.
 use oberon_front_ir::{
     checked_scalar_interface,lower_module,lower_module_with_record_objects_and_interfaces,
-    Expr,Stmt,
+    Expr, LocatedExpr,Stmt,
 };
 
 const SOURCE:&str=r#"
@@ -27,10 +27,10 @@ END RecordVar.
 "#;
 
 /// Visit only call operands; arithmetic nesting must not change ABI identity.
-fn call_actuals(expr:&Expr,out:&mut Vec<Expr>) {
-    match expr {
+fn call_actuals(expr:&LocatedExpr,out:&mut Vec<Expr>) {
+    match &expr.kind {
         Expr::Call{args,..}|Expr::ImportedCall{args,..}=>{
-            out.push(args[0].clone());
+            out.push(args[0].kind.clone());
         }
         Expr::Binary(_,left,right)=>{
             call_actuals(left,out);
@@ -53,21 +53,21 @@ fn record_field_var_lowers_to_checked_existing_native_storage_addresses() {
     call_actuals(result,&mut actuals);
     assert_eq!(actuals,[
         Expr::AddressOfArrayElement {
-            array:0,index:Box::new(Expr::Integer(0)),
+            array:0,index:Box::new(Expr::Integer(0).into()),
         },
         Expr::AddressOfArrayElement {
-            array:1,index:Box::new(Expr::Integer(0)),
+            array:1,index:Box::new(Expr::Integer(0).into()),
         },
         Expr::AddressOfRecordField {
             array:2,byte_offset:4,bits:32,
         },
         Expr::AddressOfArrayElement {
-            array:3,index:Box::new(Expr::Integer(0)),
+            array:3,index:Box::new(Expr::Integer(0).into()),
         },
     ]);
     assert!(matches!(&module.functions[1].body[0].kind,
-        Stmt::Return(Expr::Call{name,args,..}) if name=="Bump"
-            && matches!(args[0],Expr::AddressOfScalar(0))));
+        Stmt::Return(LocatedExpr { kind: Expr::Call{name,args,..}, .. }) if name=="Bump"
+            && matches!(args[0],LocatedExpr { kind: Expr::AddressOfScalar(0), .. })));
 }
 
 #[test]
@@ -88,16 +88,16 @@ fn imported_var_integer_accepts_checked_record_field_and_byte_layout() {
     let interface=checked_scalar_interface(provider).unwrap();
     let (module,_,_,_)=lower_module_with_record_objects_and_interfaces(
         source,&[interface]).unwrap();
-    let Stmt::Return(Expr::Binary(_,left,_))=
+    let Stmt::Return(LocatedExpr { kind: Expr::Binary(_,left,_), .. })=
         &module.functions[0].body.last().unwrap().kind else {
         panic!("missing expression");
     };
     assert!(matches!(left.as_ref(),
-        Expr::ImportedCall{module,name,args,..}
+        LocatedExpr { kind: Expr::ImportedCall{module,name,args,..}, .. }
         if module=="Ops" && name=="Bump" &&
             matches!(args.as_slice(),[
-                Expr::AddressOfRecordField{array:0,byte_offset:4,bits:32},
-                Expr::Integer(7)
+                LocatedExpr { kind: Expr::AddressOfRecordField{array:0,byte_offset:4,bits:32}, .. },
+                LocatedExpr { kind: Expr::Integer(7), .. }
             ])));
 }
 

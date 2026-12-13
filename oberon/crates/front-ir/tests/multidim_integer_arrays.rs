@@ -1,4 +1,4 @@
-use oberon_front_ir::{lower_module,Expr,Stmt,ArrayLocal,ArrayGlobal};
+use oberon_front_ir::{lower_module,Expr, LocatedExpr,Stmt,ArrayLocal,ArrayGlobal};
 
 #[test]
 fn checked_two_dimensional_integer_arrays_use_contiguous_storage() {
@@ -23,10 +23,10 @@ fn checked_two_dimensional_integer_arrays_use_contiguous_storage() {
     ]);
     assert!(matches!(&f.body[0].kind,Stmt::AssignMultiArray {
         array:0,dims,indices,..
-    } if dims==&[2,3] && indices==&[Expr::Integer(1),Expr::Integer(2)]));
+    } if dims==&[2,3] && matches!(indices.as_slice(),[LocatedExpr { kind: Expr::Integer(1), .. },LocatedExpr { kind: Expr::Integer(2), .. }])));
     assert!(matches!(&f.body[1].kind,Stmt::AssignMultiArray {
         array:1,dims,indices,..
-    } if dims==&[2,3] && indices==&[Expr::Integer(0),Expr::Integer(2)]));
+    } if dims==&[2,3] && matches!(indices.as_slice(),[LocatedExpr { kind: Expr::Integer(0), .. },LocatedExpr { kind: Expr::Integer(2), .. }])));
 }
 
 #[test]

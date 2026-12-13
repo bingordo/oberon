@@ -199,6 +199,27 @@ struct PointerAccess {
 }
 
 
+/// An expression in the checked projection. Its source offset belongs to the
+/// expression itself, not its parent or an auxiliary traversal index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocatedExpr {
+    pub source_offset: Option<u32>,
+    pub kind: Expr,
+}
+
+impl LocatedExpr {
+    fn at(source_offset: u32, kind: Expr) -> Self {
+        Self { source_offset: Some(source_offset), kind }
+    }
+}
+
+/// Compiler-generated operands have no independently authored coordinates.
+impl From<Expr> for LocatedExpr {
+    fn from(kind: Expr) -> Self {
+        Self { source_offset: None, kind }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Expr {
     Variable(usize),
@@ -207,22 +228,22 @@ pub enum Expr {
     /// Address of one checked fixed-array INTEGER element for a VAR actual.
     /// The consumer must evaluate the subscript once, emit its signed bounds
     /// check, then pass the address of the selected word, not a copied value.
-    AddressOfArrayElement { array: usize, index: Box<Expr> },
+    AddressOfArrayElement { array: usize, index: Box<LocatedExpr> },
     /// As above, with one independent bounds check per source dimension.
     /// Flattening an offset cannot replace those per-dimension checks.
     AddressOfMultiArrayElement {
-        array: usize, indices: Vec<Expr>, dims: Vec<u32>,
+        array: usize, indices: Vec<LocatedExpr>, dims: Vec<u32>,
     },
     /// Source-checked INTEGER leaf in private BYTE/INTEGER record storage.
     /// Its exact aligned byte offset comes from checked record layout.
     /// Only VAR INTEGER calls may consume this address, not an aggregate ABI.
     AddressOfRecordField { array: usize, byte_offset: u32, bits: u8 },
     /// Index into Function.arrays; the subscript is a checked INTEGER expr.
-    ArrayElement { array: usize, index: Box<Expr> },
+    ArrayElement { array: usize, index: Box<LocatedExpr> },
     /// Source-checked fixed INTEGER array, flattened into one native
     /// contiguous word allocation. Each dimension must be checked on its
     /// own: an in-range flattened offset is not proof of valid subscripts.
-    MultiArrayElement { array: usize, indices: Vec<Expr>, dims: Vec<u32> },
+    MultiArrayElement { array: usize, indices: Vec<LocatedExpr>, dims: Vec<u32> },
     /// Source-checked private record leaf: exact byte offset from its
     /// existing declared local/global storage root, with width 8 or 32.
     /// No free pointer, by-value record ABI or arbitrary byte access.
@@ -233,21 +254,21 @@ pub enum Expr {
     /// Full-width pointer from a local/global object or a checked link.
     PointerValue {pointer:usize,hops:Vec<u32>,byte_offset:Option<u32>},
     NilPointer,
-    PointerNullTest {value:Box<Expr>,equal:bool},
+    PointerNullTest {value:Box<LocatedExpr>,equal:bool},
     Integer(i32),
     Boolean(bool),
-    Binary(Op, Box<Expr>, Box<Expr>),
+    Binary(Op, Box<LocatedExpr>, Box<LocatedExpr>),
     /// BOOLEAN negation; the consumer lowers this as a reversed CFG edge.
-    Not(Box<Expr>),
+    Not(Box<LocatedExpr>),
     /// Source-checked scalar function call, including BOOLEAN by-value
     /// arguments and results. The native ABI carries each BOOLEAN as I32 0/1.
     Call {
-        name:String,args:Vec<Expr>,
+        name:String,args:Vec<LocatedExpr>,
         boolean_arguments:Vec<bool>,returns_boolean:bool,
     },
     /// Direct call to imported source-checked scalar function.
     ImportedCall {
-        module:String,name:String,args:Vec<Expr>,
+        module:String,name:String,args:Vec<LocatedExpr>,
         boolean_arguments:Vec<bool>,returns_boolean:bool,
     },
 }
@@ -279,24 +300,24 @@ impl LocatedStmt {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Stmt {
-    Assign { variable: usize, value: Expr },
+    Assign { variable: usize, value: LocatedExpr },
     /// Predefined INC/DEC of a checked 1D INTEGER array element.
     /// The native consumer must evaluate index exactly once.
-    UpdateArray { array: usize, index: Expr, step: Expr, decrement: bool },
+    UpdateArray { array: usize, index: LocatedExpr, step: LocatedExpr, decrement: bool },
     /// Checked multidimensional update; the native consumer computes one
     /// address and reuses it for the read-modify-write operation.
-    UpdateMultiArray { array: usize, indices: Vec<Expr>, dims: Vec<u32>,
-        step: Expr, decrement: bool },
-    AssignArray { array: usize, index: Expr, value: Expr },
-    AssignMultiArray { array: usize, indices: Vec<Expr>, dims: Vec<u32>, value: Expr },
+    UpdateMultiArray { array: usize, indices: Vec<LocatedExpr>, dims: Vec<u32>,
+        step: LocatedExpr, decrement: bool },
+    AssignArray { array: usize, index: LocatedExpr, value: LocatedExpr },
+    AssignMultiArray { array: usize, indices: Vec<LocatedExpr>, dims: Vec<u32>, value: LocatedExpr },
     /// Ordered byte-exact private record leaf write; widths 8/32 only.
-    AssignRecordField { array: usize, byte_offset: u32, bits: u8, value: Expr },
-    AssignPointerField {pointer:usize,byte_offset:u32,bits:u8,value:Expr},
+    AssignRecordField { array: usize, byte_offset: u32, bits: u8, value: LocatedExpr },
+    AssignPointerField {pointer:usize,byte_offset:u32,bits:u8,value:LocatedExpr},
     NewPointer {pointer:usize,bytes:u32},
     AssignPointer {pointer:usize,source:Option<usize>},
-    AssignPointerValue {pointer:usize,value:Expr},
+    AssignPointerValue {pointer:usize,value:LocatedExpr},
     AssignPointerChainField {
-        pointer:usize,hops:Vec<u32>,byte_offset:u32,bits:u8,value:Expr,
+        pointer:usize,hops:Vec<u32>,byte_offset:u32,bits:u8,value:LocatedExpr,
     },
     NewPointerLink {pointer:usize,hops:Vec<u32>,byte_offset:u32,bytes:u32},
     /// Checked record/subrecord byte range, including padding. The frontend
@@ -307,11 +328,11 @@ pub enum Stmt {
         src_array: usize, src_byte_offset: u32,
         byte_length: u32, reverse: bool,
     },
-    Return(Expr),
+    Return(LocatedExpr),
     /// Evaluate a procedure call for its effect, ignoring its result.
-    Call(Expr),
-    If { condition: Expr, then_body: Vec<LocatedStmt>, else_body: Vec<LocatedStmt> },
-    While { condition: Expr, body: Vec<LocatedStmt> },
+    Call(LocatedExpr),
+    If { condition: LocatedExpr, then_body: Vec<LocatedStmt>, else_body: Vec<LocatedStmt> },
+    While { condition: LocatedExpr, body: Vec<LocatedStmt> },
 }
 
 // Private homogeneous INTEGER records now use contiguous checked memory,
@@ -729,23 +750,23 @@ fn resolve_pointer_access(
 fn pointer_value(
     expr:&OberonExpr,pointers:&PointerBindings,
     targets:&PointerTargets,
-)->Result<Option<(Expr,String)>,String> {
+)->Result<Option<(LocatedExpr,String)>,String> {
     match &expr.kind {
         ExprKind::Nil=>Ok(None),
         ExprKind::Designator(d) if d.base.len()==1 && d.sels.is_empty()=>{
             let (index,object)=pointers.get(&d.base[0])
                 .ok_or("expected source-checked pointer variable")?;
-            Ok(Some((Expr::PointerValue {
+            Ok(Some((LocatedExpr::at(expr.span.lo, Expr::PointerValue {
                 pointer:*index,hops:Vec::new(),byte_offset:None,
-            },object.record.clone())))
+            }),object.record.clone())))
         },
         ExprKind::Designator(d)=>{
             let access=resolve_pointer_access(d,pointers,targets)?;
             let target=access.target.ok_or("expected pointer-valued record field")?;
-            Ok(Some((Expr::PointerValue {
+            Ok(Some((LocatedExpr::at(expr.span.lo, Expr::PointerValue {
                 pointer:access.root,hops:access.hops,
                 byte_offset:Some(access.offset),
-            },target)))
+            }),target)))
         },
         _=>Err("pointer value must be NIL or a checked pointer designator".into()),
     }
@@ -764,13 +785,13 @@ fn record_field(records:&RecordObjects, base:&str, field:&str)->Result<Expr,Stri
         })
     } else {
         Ok(Expr::ArrayElement {
-            array:*object,index:Box::new(Expr::Integer(offset as i32)),
+            array:*object,index:Box::new(Expr::Integer(offset as i32).into()),
         })
     }
 }
 
 fn record_store(
-    records:&RecordObjects, base:&str,field:&str,value:Expr,
+    records:&RecordObjects, base:&str,field:&str,value:LocatedExpr,
 )->Result<Stmt,String> {
     Ok(match record_field(records,base,field)? {
         Expr::ArrayElement {array,index}=>Stmt::AssignArray {
@@ -899,10 +920,10 @@ fn lower_record_copy(target:&syntax::ast::Designator, value:&OberonExpr,
     let mut offsets=(0..dst_words.len()).collect::<Vec<_>>();
     if backward {offsets.reverse();}
     Ok(Some(offsets.into_iter().map(|i|Stmt::AssignArray {
-        array:dest,index:Expr::Integer(dst_words[i].0 as i32),
+        array:dest,index:Expr::Integer(dst_words[i].0 as i32).into(),
         value:Expr::ArrayElement {
-            array:source,index:Box::new(Expr::Integer(src_words[i].0 as i32)),
-        },
+            array:source,index:Box::new(Expr::Integer(src_words[i].0 as i32).into()),
+        }.into(),
     }).collect()))
 }
 
@@ -993,7 +1014,7 @@ fn lower_var_scalar_actual(
     pointers:&PointerContext<'_>,
     functions:&HashMap<String,CallSignature>,
     constants:&CheckedConstants,
-)->Result<Expr,String> {
+)->Result<LocatedExpr,String> {
     let ExprKind::Designator(actual)=&arg.kind else {
         return Err("VAR scalar argument must be a checked assignable designator".into());
     };
@@ -1001,7 +1022,7 @@ fn lower_var_scalar_actual(
         return Err("VAR scalar argument must select a checked local or global object".into());
     }
     let root=actual.base[0].as_str();
-    match actual.sels.as_slice() {
+    let kind = match actual.sels.as_slice() {
         []=>{
             let index=names.get(root)
                 .ok_or("VAR scalar argument is not an addressable checked object")?;
@@ -1046,7 +1067,8 @@ fn lower_var_scalar_actual(
             }
         }
         _=>Err("VAR argument needs a checked scalar, INTEGER array element or INTEGER record field".into()),
-    }
+    }?;
+    Ok(LocatedExpr::at(arg.span.lo, kind))
 }
 
 fn lower_call(d:&syntax::ast::Designator,
@@ -1095,6 +1117,16 @@ fn lower_call(d:&syntax::ast::Designator,
 }
 
 fn lower_expr(expr: &OberonExpr, names: &HashMap<&str, usize>,
+              arrays: &ArrayBindings<'_>,
+              records: &RecordObjects,
+              pointers:&PointerContext<'_>,
+              functions:&HashMap<String,CallSignature>,
+              constants:&CheckedConstants) -> Result<LocatedExpr, String> {
+    lower_expr_kind(expr,names,arrays,records,pointers,functions,constants)
+        .map(|kind| LocatedExpr::at(expr.span.lo, kind))
+}
+
+fn lower_expr_kind(expr: &OberonExpr, names: &HashMap<&str, usize>,
               arrays: &ArrayBindings<'_>,
               records: &RecordObjects,
               pointers:&PointerContext<'_>,
@@ -1208,7 +1240,7 @@ fn lower_expr(expr: &OberonExpr, names: &HashMap<&str, usize>,
         }
         ExprKind::Unary(UnOp::Not, a) => Ok(Expr::Not(Box::new(
             lower_expr(a,names,arrays,records,pointers,functions,constants)?))),
-        ExprKind::Unary(UnOp::Plus, a) => lower_expr(a,names,arrays,records,pointers,functions,constants),
+        ExprKind::Unary(UnOp::Plus, a) => lower_expr_kind(a,names,arrays,records,pointers,functions,constants),
         ExprKind::Unary(UnOp::Neg, a) => {
             // The signed minimum's positive magnitude is not representable
             // as an i32. Handle it before validating positive literals.
@@ -1217,7 +1249,7 @@ fn lower_expr(expr: &OberonExpr, names: &HashMap<&str, usize>,
                     .map(Expr::Integer)
                     .map_err(|_| format!("INTEGER literal out of range at {}", expr.span.lo));
             }
-            Ok(Expr::Binary(Op::Sub, Box::new(Expr::Integer(0)),
+            Ok(Expr::Binary(Op::Sub, Box::new(Expr::Integer(0).into()),
                             Box::new(lower_expr(a,names,arrays,records,pointers,functions,constants)?)))
         },
         _ => Err(format!("unsupported expression at {}", expr.span.lo)),
@@ -1261,7 +1293,7 @@ fn lower_inc_dec(
     let step=if let Some(value)=args.get(1) {
         lower_expr(value,names,arrays,records,pointers,functions,constants)?
     } else {
-        Expr::Integer(1)
+        Expr::Integer(1).into()
     };
     if target.sels.is_empty() {
         let variable=*names.get(target.base[0].as_str())
@@ -1270,7 +1302,7 @@ fn lower_inc_dec(
             variable,
             value: Expr::Binary(
                 if decrement {Op::Sub} else {Op::Add},
-                Box::new(Expr::Variable(variable)),Box::new(step)),
+                Box::new(LocatedExpr::at(args[0].span.lo, Expr::Variable(variable))),Box::new(step)).into(),
         }));
     }
     if let [syntax::ast::Selector::Index(indices)] = target.sels.as_slice() {
@@ -1340,8 +1372,8 @@ fn lower_stmts(stmts: &[OberonStmt], names: &HashMap<&str, usize>,
                 if let Some(stmt)=lower_inc_dec(d,names,arrays,records,pointers,functions,constants)? {
                     out.push(LocatedStmt::new(s.span.lo, stmt));
                 } else {
-                    out.push(LocatedStmt::new(s.span.lo, Stmt::Call(lower_call(
-                        d,names,arrays,records,pointers,functions,constants)?)));
+                    out.push(LocatedStmt::new(s.span.lo, Stmt::Call(LocatedExpr::at(d.span.lo, lower_call(
+                        d,names,arrays,records,pointers,functions,constants)?))));
                 }
             },
             StmtKind::Assign { target, value } if target.sels.is_empty() &&
@@ -1352,7 +1384,7 @@ fn lower_stmts(stmts: &[OberonStmt], names: &HashMap<&str, usize>,
                         if record!=object.record {
                             return Err("pointer assignment requires same nominal record target".into());
                         }
-                        if let Expr::PointerValue {pointer:from,hops,byte_offset:None}=&source {
+                        if let Expr::PointerValue {pointer:from,hops,byte_offset:None}=&source.kind {
                             if hops.is_empty() {
                                 out.push(LocatedStmt::new(s.span.lo, Stmt::AssignPointer {
                                     pointer:*pointer,source:Some(*from),
@@ -1385,7 +1417,7 @@ fn lower_stmts(stmts: &[OberonStmt], names: &HashMap<&str, usize>,
                 let val=if let Some(record)=&access.target {
                     match pointer_value(value,pointers.objects,pointers.targets)? {
                         Some((source,source_record)) if source_record==*record=>source,
-                        None=>Expr::NilPointer,
+                        None=>LocatedExpr::at(value.span.lo, Expr::NilPointer),
                         _=>return Err("pointer-link assignment requires compatible nominal record target".into()),
                     }
                 } else {
@@ -1481,7 +1513,7 @@ fn lower_stmts(stmts: &[OberonStmt], names: &HashMap<&str, usize>,
                 out.extend(repeated.clone());
                 out.push(LocatedStmt::new(until.span.lo, Stmt::While {
                     condition: Expr::Binary(Op::Eq,Box::new(condition),
-                                            Box::new(Expr::Boolean(false))),
+                                            Box::new(Expr::Boolean(false).into())).into(),
                     body: repeated,
                 }));
             }
@@ -1986,15 +2018,15 @@ mod tests {
         assert_eq!(f.locals, ["sum"]);
         assert_eq!(f.arrays, [ArrayLocal{name:"tmp".into(),length:2}]);
         assert!(matches!(&f.body[0].kind, Stmt::AssignArray {
-            array:0,index:Expr::Integer(0),value:Expr::Variable(0),
+            array:0,index:LocatedExpr { kind: Expr::Integer(0), .. },value:LocatedExpr { kind: Expr::Variable(0), .. },
         }));
         assert!(matches!(&f.body[1].kind, Stmt::AssignArray {
-            array:0,index:Expr::Integer(1),
-            value:Expr::ArrayElement {array:1,index,..}
-        } if matches!(index.as_ref(), Expr::Integer(0))));
+            array:0,index:LocatedExpr { kind: Expr::Integer(1), .. },
+            value:LocatedExpr { kind: Expr::ArrayElement {array:1,index,..}, .. }
+        } if matches!(index.as_ref(), LocatedExpr { kind: Expr::Integer(0), .. })));
         assert!(matches!(&module.initializer.as_ref().unwrap().body[0].kind,
-                         Stmt::AssignArray {array:0,index:Expr::Integer(0),
-                             value:Expr::Integer(7)}));
+                         Stmt::AssignArray {array:0,index:LocatedExpr { kind: Expr::Integer(0), .. },
+                             value:LocatedExpr { kind: Expr::Integer(7), .. }}));
     }
 
     #[test]
@@ -2044,14 +2076,14 @@ mod tests {
         let f=&m.functions[0];
         assert_eq!(f.arrays,[ArrayLocal{name:"q".into(),length:3}]);
         assert!(matches!(&f.body[0].kind,Stmt::AssignArray {
-            array:0,index:Expr::Integer(0),..
+            array:0,index:LocatedExpr { kind: Expr::Integer(0), .. },..
         }));
         // Inherited field b keeps offset 1; derived-only c is at offset 2.
         assert!(matches!(&f.body[1].kind,Stmt::AssignArray {
-            array:0,index:Expr::Integer(1),..
+            array:0,index:LocatedExpr { kind: Expr::Integer(1), .. },..
         }));
         assert!(matches!(&f.body[2].kind,Stmt::AssignArray {
-            array:0,index:Expr::Integer(2),..
+            array:0,index:LocatedExpr { kind: Expr::Integer(2), .. },..
         }));
         // 3 source stores + 3 derived copies + only 2 base-prefix copies.
         assert_eq!(f.body.iter().filter(|stmt|matches!(&stmt.kind,Stmt::AssignArray{..})).count(),8);
@@ -2091,15 +2123,15 @@ mod tests {
         assert_eq!(f.arrays,[ArrayLocal{name:"local".into(),length:6}]);
         for (offset, stmt) in f.body.iter().enumerate().take(6) {
             assert!(matches!(&stmt.kind,
-                Stmt::AssignArray{array:0,index:Expr::Integer(i),..}
+                Stmt::AssignArray{array:0,index:LocatedExpr { kind: Expr::Integer(i), .. },..}
                 if *i==offset as i32));
         }
         assert!(matches!(&f.body[6].kind,
-            Stmt::AssignArray {array:1,index:Expr::Integer(0),
-                value:Expr::ArrayElement{array:0,..}}));
+            Stmt::AssignArray {array:1,index:LocatedExpr { kind: Expr::Integer(0), .. },
+                value:LocatedExpr { kind: Expr::ArrayElement{array:0,..}, .. }}));
         assert!(matches!(&f.body[7].kind,
-            Stmt::AssignArray {array:1,index:Expr::Integer(4),
-                value:Expr::ArrayElement{array:0,..}}));
+            Stmt::AssignArray {array:1,index:LocatedExpr { kind: Expr::Integer(4), .. },
+                value:LocatedExpr { kind: Expr::ArrayElement{array:0,..}, .. }}));
     }
 
     #[test]
@@ -2127,19 +2159,19 @@ mod tests {
         assert_eq!(f.body.iter().filter(|s|matches!(&s.kind,Stmt::AssignArray{..})).count(),12);
         // Read from separate[0], write into tree[0].
         assert!(matches!(&f.body[2].kind,Stmt::AssignArray {
-            array:0,index:Expr::Integer(0),
-            value:Expr::ArrayElement{array:1,index,..}
-        } if matches!(index.as_ref(),Expr::Integer(0))));
+            array:0,index:LocatedExpr { kind: Expr::Integer(0), .. },
+            value:LocatedExpr { kind: Expr::ArrayElement{array:1,index,..}, .. }
+        } if matches!(index.as_ref(),LocatedExpr { kind: Expr::Integer(0), .. })));
         // For a same-object copy to a higher address the memmove-safe
         // direction is right[1] := left[1], then right[0] := left[0].
         assert!(matches!(&f.body[4].kind,Stmt::AssignArray {
-            array:0,index:Expr::Integer(3),
-            value:Expr::ArrayElement{array:0,index,..}
-        } if matches!(index.as_ref(),Expr::Integer(1))));
+            array:0,index:LocatedExpr { kind: Expr::Integer(3), .. },
+            value:LocatedExpr { kind: Expr::ArrayElement{array:0,index,..}, .. }
+        } if matches!(index.as_ref(),LocatedExpr { kind: Expr::Integer(1), .. })));
         assert!(matches!(&f.body[5].kind,Stmt::AssignArray {
-            array:0,index:Expr::Integer(2),
-            value:Expr::ArrayElement{array:0,index,..}
-        } if matches!(index.as_ref(),Expr::Integer(0))));
+            array:0,index:LocatedExpr { kind: Expr::Integer(2), .. },
+            value:LocatedExpr { kind: Expr::ArrayElement{array:0,index,..}, .. }
+        } if matches!(index.as_ref(),LocatedExpr { kind: Expr::Integer(0), .. })));
     }
 
     #[test]
@@ -2216,7 +2248,7 @@ mod tests {
         assert_eq!(init.globals,["counter"]);
         assert_eq!(init.global_arrays[0].length,4);
         assert!(matches!(&init.body[0].kind,Stmt::Assign{variable:0,
-            value:Expr::Call{name,args,..}} if name=="Twice"&&args.len()==1));
+            value:LocatedExpr { kind: Expr::Call{name,args,..}, .. }} if name=="Twice"&&args.len()==1));
         assert!(matches!(&init.body[1].kind,Stmt::AssignArray{array:0,..}));
         assert!(matches!(&init.body[2].kind,Stmt::If{..}));
         assert!(module.functions.iter().all(|f|f.name!="__module_init"));
@@ -2232,7 +2264,7 @@ mod tests {
             END M.";
         let init=lower_module(source).unwrap();
         assert!(matches!(init.initializer.unwrap().body.as_slice(),
-            [LocatedStmt { kind: Stmt::Assign{variable:0,value:Expr::Integer(47)}, .. }]));
+            [LocatedStmt { kind: Stmt::Assign{variable:0,value:LocatedExpr { kind: Expr::Integer(47), .. }}, .. }]));
         let invalid="MODULE M; VAR n*: INTEGER;
             BEGIN n := TRUE END M.";
         assert!(lower_module(invalid).is_err());
@@ -2249,7 +2281,7 @@ mod tests {
         let module=lower_module(src).unwrap();
         assert_eq!(module.functions.len(),2);
         assert!(matches!(&module.functions[1].body[0].kind,
-            Stmt::Return(Expr::Call{name,args,..}) if
+            Stmt::Return(LocatedExpr { kind: Expr::Call{name,args,..}, .. }) if
                 name=="Add" && args.len()==2));
         // The semantic checker follows Oberon's declaration-order rule:
         // calling a later procedure without a prior declaration is invalid.
@@ -2280,7 +2312,7 @@ mod tests {
             BEGIN RETURN x + y * 3 END Sum; END Math.").unwrap();
         assert_eq!(m.name, "Math");
         assert_eq!(m.functions[0].parameters, ["x", "y"]);
-        assert!(matches!(m.functions[0].body[0].kind, Stmt::Return(Expr::Binary(Op::Add, _, _))));
+        assert!(matches!(m.functions[0].body[0].kind, Stmt::Return(LocatedExpr { kind: Expr::Binary(Op::Add, _, _), .. })));
     }
 
     #[test]
@@ -2310,8 +2342,8 @@ mod tests {
         assert_eq!(body.len(), 4);
         assert!(matches!(&body[1].kind, Stmt::Assign { .. }));
         assert!(matches!(&body[2].kind, Stmt::While {
-            condition: Expr::Binary(Op::Eq, _, rhs), body: repeated,
-        } if **rhs == Expr::Boolean(false) &&
+            condition: LocatedExpr { kind: Expr::Binary(Op::Eq, _, rhs), .. }, body: repeated,
+        } if matches!(**rhs,LocatedExpr { kind: Expr::Boolean(false), .. }) &&
              repeated.as_slice() == &body[1..2]));
     }
 
@@ -2336,17 +2368,17 @@ mod tests {
         let m=lower_module(src).unwrap();
         let body=&m.functions[0].body;
         assert!(matches!(&body[1].kind, Stmt::Assign{
-            value:Expr::Binary(Op::Add,_,step),..
-        } if **step==Expr::Integer(1)));
+            value:LocatedExpr { kind: Expr::Binary(Op::Add,_,step), .. },..
+        } if matches!(**step,LocatedExpr { kind: Expr::Integer(1), .. })));
         assert!(matches!(&body[2].kind, Stmt::Assign{
-            value:Expr::Binary(Op::Sub,_,step),..
-        } if **step==Expr::Integer(2)));
+            value:LocatedExpr { kind: Expr::Binary(Op::Sub,_,step), .. },..
+        } if matches!(**step,LocatedExpr { kind: Expr::Integer(2), .. })));
         assert!(matches!(&body[3].kind, Stmt::UpdateArray{
-            index:Expr::Integer(1),step:Expr::Variable(_),
+            index:LocatedExpr { kind: Expr::Integer(1), .. },step:LocatedExpr { kind: Expr::Variable(_), .. },
             decrement:false,..
         }));
         assert!(matches!(&body[4].kind, Stmt::UpdateArray{
-            index:Expr::Integer(1),step:Expr::Integer(1),
+            index:LocatedExpr { kind: Expr::Integer(1), .. },step:LocatedExpr { kind: Expr::Integer(1), .. },
             decrement:true,..
         }));
     }
@@ -2368,13 +2400,13 @@ mod tests {
         let m=lower_module(src).unwrap();
         let body=&m.functions[0].body;
         assert!(matches!(&body[0].kind, Stmt::UpdateMultiArray{
-            indices,dims,step:Expr::Variable(0),decrement:false,..
-        } if dims==&[2,3] && indices==&[
-            Expr::Integer(1),Expr::Integer(2)]));
+            indices,dims,step:LocatedExpr { kind: Expr::Variable(0), .. },decrement:false,..
+        } if dims==&[2,3] && matches!(indices.as_slice(),[
+            LocatedExpr { kind: Expr::Integer(1), .. },LocatedExpr { kind: Expr::Integer(2), .. }])));
         assert!(matches!(&body[1].kind, Stmt::UpdateMultiArray{
-            indices,dims,step:Expr::Integer(1),decrement:true,..
-        } if dims==&[2,3,4] && indices==&[
-            Expr::Integer(1),Expr::Integer(2),Expr::Integer(3)]));
+            indices,dims,step:LocatedExpr { kind: Expr::Integer(1), .. },decrement:true,..
+        } if dims==&[2,3,4] && matches!(indices.as_slice(),[
+            LocatedExpr { kind: Expr::Integer(1), .. },LocatedExpr { kind: Expr::Integer(2), .. },LocatedExpr { kind: Expr::Integer(3), .. }])));
     }
 
     #[test]
@@ -2403,14 +2435,14 @@ mod tests {
         assert_eq!(m.functions[2].boolean_variables,[0]);
         assert!(!m.functions[2].returns_boolean);
         assert!(matches!(&m.functions[3].body[0].kind, Stmt::Assign{
-            value:Expr::Binary(Op::And,_,rhs),..
-        } if matches!(&**rhs,Expr::Call{
+            value:LocatedExpr { kind: Expr::Binary(Op::And,_,rhs), .. },..
+        } if matches!(&**rhs,LocatedExpr { kind: Expr::Call{
             returns_boolean:true,boolean_arguments,args,..
-        } if boolean_arguments==&[false] && args.len()==1)));
+        }, .. } if boolean_arguments==&[false] && args.len()==1)));
         assert!(matches!(&m.functions[3].body[1].kind, Stmt::If{
-            condition:Expr::Call{
+            condition:LocatedExpr { kind: Expr::Call{
                 returns_boolean:true,boolean_arguments,args,..
-            },..
+            }, .. },..
         } if boolean_arguments==&[true,true] && args.len()==2));
         let sym=checked_scalar_interface(source).unwrap();
         let view=render_interface(&sym);
@@ -2434,9 +2466,9 @@ mod tests {
         assert_eq!(module.imported_procedures[0].boolean_parameters,[false,true]);
         assert!(module.imported_procedures[0].returns_boolean);
         assert!(matches!(&module.functions[0].body[0].kind,Stmt::If {
-            condition:Expr::ImportedCall{
+            condition:LocatedExpr { kind: Expr::ImportedCall{
                 returns_boolean:true,boolean_arguments,args,..
-            },..
+            }, .. },..
         } if boolean_arguments==&[false,true] && args.len()==2));
     }
 
@@ -2470,14 +2502,14 @@ mod tests {
         assert_eq!(m.functions[0].boolean_variables,[1,2,4]);
         assert_eq!(m.initializer.as_ref().unwrap().boolean_variables,[0]);
         assert!(matches!(&m.functions[0].body[0].kind,Stmt::Assign{
-            variable:1,value:Expr::Binary(Op::And,_,_)
+            variable:1,value:LocatedExpr { kind: Expr::Binary(Op::And,_,_), .. }
         }));
         assert!(matches!(&m.functions[0].body[1].kind,Stmt::Assign{
-            variable:4,value:Expr::Binary(Op::Or,_,_)
+            variable:4,value:LocatedExpr { kind: Expr::Binary(Op::Or,_,_), .. }
         }));
         assert!(matches!(&m.functions[0].body[2].kind,Stmt::Assign{
-            variable:2,value:Expr::Binary(Op::Or,left,_)
-        } if matches!(&**left,Expr::Not(_))));
+            variable:2,value:LocatedExpr { kind: Expr::Binary(Op::Or,left,_), .. }
+        } if matches!(&**left,LocatedExpr { kind: Expr::Not(_), .. })));
     }
 
     #[test]
@@ -2510,8 +2542,8 @@ mod tests {
         assert!(with_boolean_call.functions[0].returns_boolean);
         assert!(matches!(&with_boolean_call.functions[1].body[0].kind,
             Stmt::If {
-                condition:Expr::Binary(Op::And,_,right),..
-            } if matches!(&**right,Expr::Call{returns_boolean:true,..})));
+                condition:LocatedExpr { kind: Expr::Binary(Op::And,_,right), .. },..
+            } if matches!(&**right,LocatedExpr { kind: Expr::Call{returns_boolean:true,..}, .. })));
         let src="MODULE Logic;
             PROCEDURE Run*(n: INTEGER): INTEGER;
             BEGIN
@@ -2522,11 +2554,11 @@ mod tests {
         let module=lower_module(src).unwrap();
         let body=&module.functions[0].body;
         assert!(matches!(&body[0].kind,Stmt::If {
-            condition:Expr::Binary(Op::And,_,_),..
+            condition:LocatedExpr { kind: Expr::Binary(Op::And,_,_), .. },..
         }));
         let Stmt::If{else_body,..}=&body[0].kind else {unreachable!()};
         assert!(matches!(&else_body[0].kind,Stmt::If{
-            condition:Expr::Binary(Op::Or,_,_),..
+            condition:LocatedExpr { kind: Expr::Binary(Op::Or,_,_), .. },..
         }));
     }
 
@@ -2542,12 +2574,12 @@ mod tests {
         let module=lower_module(src).unwrap();
         let body=&module.functions[0].body;
         assert!(matches!(&body[1].kind,Stmt::While{
-            condition:Expr::Binary(Op::And,left,_),..
-        } if matches!(&**left,Expr::Not(_))));
+            condition:LocatedExpr { kind: Expr::Binary(Op::And,left,_), .. },..
+        } if matches!(&**left,LocatedExpr { kind: Expr::Not(_), .. })));
         assert!(matches!(&body[3].kind,Stmt::While{
-            condition:Expr::Binary(Op::Eq,left,right),..
-        } if matches!(&**left,Expr::Binary(Op::Or,_,_))
-            && **right==Expr::Boolean(false)));
+            condition:LocatedExpr { kind: Expr::Binary(Op::Eq,left,right), .. },..
+        } if matches!(&**left,LocatedExpr { kind: Expr::Binary(Op::Or,_,_), .. })
+            && matches!(**right,LocatedExpr { kind: Expr::Boolean(false), .. })));
     }
 
     #[test]
@@ -2561,11 +2593,11 @@ mod tests {
         let m = lower_module(source).unwrap();
         assert_eq!(m.functions.len(), 2);
         assert!(matches!(&m.functions[0].body[0].kind,
-            Stmt::Return(Expr::Binary(Op::Div, lhs, rhs))
-            if **lhs == Expr::Variable(0) && **rhs == Expr::Variable(1)));
+            Stmt::Return(LocatedExpr { kind: Expr::Binary(Op::Div, lhs, rhs), .. })
+            if matches!(**lhs,LocatedExpr { kind: Expr::Variable(0), .. }) && matches!(**rhs,LocatedExpr { kind: Expr::Variable(1), .. })));
         assert!(matches!(&m.functions[1].body[0].kind,
-            Stmt::Return(Expr::Binary(Op::Mod, lhs, rhs))
-            if **lhs == Expr::Variable(0) && **rhs == Expr::Variable(1)));
+            Stmt::Return(LocatedExpr { kind: Expr::Binary(Op::Mod, lhs, rhs), .. })
+            if matches!(**lhs,LocatedExpr { kind: Expr::Variable(0), .. }) && matches!(**rhs,LocatedExpr { kind: Expr::Variable(1), .. })));
     }
 
     #[test]
@@ -2593,7 +2625,7 @@ mod tests {
         assert_eq!(p.locals,vec!["other"]);
         assert!(matches!(&p.body[0].kind,Stmt::AssignArray{array:0,..}));
         assert!(matches!(&p.body[1].kind,Stmt::AssignArray{
-            value:Expr::Binary(Op::Add,_,_),..}));
+            value:LocatedExpr { kind: Expr::Binary(Op::Add,_,_), .. },..}));
         let e=lower_module("MODULE A; PROCEDURE T*(x: INTEGER): INTEGER;
             VAR a: ARRAY 0 OF INTEGER;
             BEGIN RETURN x END T; END A.");
@@ -2707,8 +2739,8 @@ mod tests {
         let m = lower_module("MODULE M; PROCEDURE P*(x: INTEGER): INTEGER; \
             BEGIN RETURN x DIV 3 END P; END M.").unwrap();
         assert!(matches!(&m.functions[0].body[0].kind,
-            Stmt::Return(Expr::Binary(Op::Div,_,rhs))
-            if **rhs==Expr::Integer(3)));
+            Stmt::Return(LocatedExpr { kind: Expr::Binary(Op::Div,_,rhs), .. })
+            if matches!(**rhs,LocatedExpr { kind: Expr::Integer(3), .. })));
         let e = lower_module("MODULE M; PROCEDURE P*(x: INTEGER): INTEGER; \
             VAR z: REAL; BEGIN RETURN x END P; END M.");
         assert!(e.unwrap_err().contains("INTEGER local"));

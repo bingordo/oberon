@@ -1,6 +1,6 @@
 use oberon_front_ir::{
     lower_module, lower_module_with_record_objects, CheckedRecordFieldType,
-    Expr, Stmt,
+    Expr, LocatedExpr, Stmt,
 };
 
 const SOURCE:&str="MODULE ByteRec;
@@ -38,10 +38,10 @@ fn source_checked_mixed_byte_and_integer_has_padded_offsets_and_word_storage() {
         Stmt::AssignRecordField {array:0,byte_offset:8,bits:8,..}));
     assert!(matches!(&f.body[3].kind,
         Stmt::AssignRecordField {array:1,byte_offset:0,bits:8,
-            value:Expr::RecordField {array:0,byte_offset:0,bits:8}}));
+            value:LocatedExpr { kind: Expr::RecordField {array:0,byte_offset:0,bits:8}, .. }}));
     assert!(matches!(&f.body[4].kind,
         Stmt::AssignRecordField {array:1,byte_offset:4,bits:32,
-            value:Expr::RecordField {array:0,byte_offset:4,bits:32}}));
+            value:LocatedExpr { kind: Expr::RecordField {array:0,byte_offset:4,bits:32}, .. }}));
     assert_eq!(lower_module(SOURCE).unwrap(),module);
 }
 

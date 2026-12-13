@@ -1,4 +1,4 @@
-use oberon_front_ir::{lower_module,Expr,Stmt};
+use oberon_front_ir::{lower_module,Expr, LocatedExpr,Stmt};
 const SOURCE:&str=r#"
 MODULE Ref;
 VAR g: INTEGER;
@@ -30,12 +30,12 @@ fn var_integer_formals_are_exclusively_addressable_scalar_arguments() {
     assert!(matches!(bump.body[0].kind,Stmt::Assign {variable:0,..}));
     let forward=&module.functions[1];
     assert_eq!(forward.parameter_by_ref,[true]);
-    assert!(matches!(&forward.body[0].kind,Stmt::Return(Expr::Call {name,args,..})
-        if name=="Bump" && matches!(args.as_slice(),[Expr::AddressOfScalar(0),Expr::Integer(2)])));
+    assert!(matches!(&forward.body[0].kind,Stmt::Return(LocatedExpr { kind: Expr::Call {name,args,..}, .. })
+        if name=="Bump" && matches!(args.as_slice(),[LocatedExpr { kind: Expr::AddressOfScalar(0), .. },LocatedExpr { kind: Expr::Integer(2), .. }])));
     let same=&module.functions[4];
     assert_eq!(same.parameter_by_ref,[true,true]);
     let alias=&module.functions[5];
-    assert!(matches!(&alias.body[1].kind,Stmt::Return(Expr::Binary(..))));
+    assert!(matches!(&alias.body[1].kind,Stmt::Return(LocatedExpr { kind: Expr::Binary(..), .. })));
 }
 
 #[test]
