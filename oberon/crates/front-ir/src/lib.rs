@@ -998,14 +998,93 @@ struct CallSignature {
     module:Option<String>,
 }
 
-/// Construct only addresses proven assignable by the Oberon checker and
-/// represented by the native bridge. Keep scalar, array and record-field
-/// address formation together for identical imported/local call admission.
-/// VAR BOOLEAN uses scalar canonical 0/1 storage; only checked INTEGER
-/// record leaf fields may escape as VAR INTEGER, never aggregate records,
-/// BYTE fields or arbitrary pointer dereferences.
-/// The index AST is stored once; the consumer must not lower it separately
-/// for a value load and for address formation.
+/// A checked source designator for a scalar, indexed word or record leaf.
+/// Preserve source-ordered index expressions exactly once; the projection
+/// determines whether to load the place or pass its original storage address.
+/// Source type/assignability remains owned by sema, not by this representation.
+#[derive(Clone,Debug)]
+enum CheckedPlace {
+    Scalar(usize),
+    Indexed {array:usize,indices:Vec<LocatedExpr>,dims:Vec<u32>},
+    RecordLeaf(Expr),
+}
+
+impl CheckedPlace {
+    /// Select load or address semantics without resolving a designator twice.
+    fn expression(self,address:bool)->Result<Expr,String> {
+        match self {
+            Self::Scalar(index)=>Ok(if address {
+                Expr::AddressOfScalar(index)
+            } else {Expr::Variable(index)}),
+            Self::Indexed {array,mut indices,dims} if dims.len()==1=>{
+                let index=Box::new(indices.remove(0));
+                Ok(if address {Expr::AddressOfArrayElement{array,index}}
+                   else {Expr::ArrayElement{array,index}})
+            }
+            Self::Indexed {array,indices,dims}=>{
+                Ok(if address {Expr::AddressOfMultiArrayElement{array,indices,dims}}
+                   else {Expr::MultiArrayElement{array,indices,dims}})
+            }
+            Self::RecordLeaf(field) if !address=>Ok(field),
+            Self::RecordLeaf(Expr::ArrayElement{array,index})=>{
+                Ok(Expr::AddressOfArrayElement{array,index})
+            }
+            Self::RecordLeaf(Expr::RecordField{array,byte_offset,bits:32})=>{
+                Ok(Expr::AddressOfRecordField{array,byte_offset,bits:32})
+            }
+            Self::RecordLeaf(_)=>Err(
+                "VAR record actual must select a checked INTEGER leaf".into()),
+        }
+    }
+}
+
+/// Resolve one source-checked assignable designator to its authoritative
+/// storage identity and, for arrays, individually checked source subscripts.
+/// The same lowering feeds ordinary reads and scalar VAR address formation.
+fn lower_checked_place(
+    actual:&syntax::ast::Designator,
+    names:&HashMap<&str,usize>,
+    arrays:&ArrayBindings<'_>,
+    records:&RecordObjects,
+    pointers:&PointerContext<'_>,
+    functions:&HashMap<String,CallSignature>,
+    constants:&CheckedConstants,
+)->Result<CheckedPlace,String> {
+    let [root]=actual.base.as_slice() else {
+        return Err("checked place must have one local or global root".into());
+    };
+    match actual.sels.as_slice() {
+        []=>{
+            let index=names.get(root.as_str())
+                .ok_or("checked scalar place needs an addressable object")?;
+            Ok(CheckedPlace::Scalar(*index))
+        }
+        [syntax::ast::Selector::Index(indices)]=>{
+            let (array,dims)=arrays.get(root.as_str())
+                .ok_or("indexed place needs a checked fixed INTEGER array")?;
+            if indices.len()!=dims.len() {
+                return Err("indexed place has wrong source rank".into());
+            }
+            let lowered=indices.iter().map(|index|
+                lower_expr(index,names,arrays,records,pointers,functions,constants))
+                .collect::<Result<Vec<_>,_>>()?;
+            Ok(CheckedPlace::Indexed {
+                array:*array,indices:lowered,dims:dims.clone(),
+            })
+        }
+        selectors if !selectors.is_empty() && selectors.iter().all(|sel|
+            matches!(sel,syntax::ast::Selector::Field(_)))=>{
+            let path=record_selector_path(actual)
+                .ok_or("record place requires a checked field path")?;
+            Ok(CheckedPlace::RecordLeaf(record_field(records,root,&path)?))
+        }
+        _=>Err("unsupported checked source designator place".into()),
+    }
+}
+
+/// Produce a pointer to the *original* semantically assignable scalar actual.
+/// A non-lvalue, BYTE record leaf, record aggregate or arbitrary pointer is
+/// rejected; address/index calculation is shared with ordinary reads.
 fn lower_var_scalar_actual(
     arg:&OberonExpr,
     names:&HashMap<&str,usize>,
@@ -1018,57 +1097,9 @@ fn lower_var_scalar_actual(
     let ExprKind::Designator(actual)=&arg.kind else {
         return Err("VAR scalar argument must be a checked assignable designator".into());
     };
-    if actual.base.len()!=1 {
-        return Err("VAR scalar argument must select a checked local or global object".into());
-    }
-    let root=actual.base[0].as_str();
-    let kind: Result<Expr, String> = match actual.sels.as_slice() {
-        []=>{
-            let index=names.get(root)
-                .ok_or("VAR scalar argument is not an addressable checked object")?;
-            Ok(Expr::AddressOfScalar(*index))
-        }
-        [syntax::ast::Selector::Index(indices)]=>{
-            let (array,dims)=arrays.get(root)
-                .ok_or("VAR indexed element needs a checked fixed INTEGER array")?;
-            if indices.len()!=dims.len() {
-                return Err("VAR indexed element has wrong source rank".into());
-            }
-            let lowered=indices.iter().map(|index|
-                lower_expr(index,names,arrays,records,pointers,functions,constants))
-                .collect::<Result<Vec<_>,_>>()?;
-            if dims.len()==1 {
-                Ok(Expr::AddressOfArrayElement {
-                    array:*array,
-                    index:Box::new(lowered.into_iter().next()
-                        .expect("checked single-dimensional subscript")),
-                })
-            } else {
-                Ok(Expr::AddressOfMultiArrayElement {
-                    array:*array,indices:lowered,dims:dims.clone(),
-                })
-            }
-        }
-        selectors if selectors.iter().all(|sel|
-            matches!(sel,syntax::ast::Selector::Field(_)))=>{
-            let path=record_selector_path(actual)
-                .ok_or("VAR record actual requires a checked field path")?;
-            // This is *only* a checked scalar leaf, not a record or
-            // subrecord address. Preserve homogeneous storage as the
-            // existing indexed-place pointer; byte-backed records use
-            // their authoritative byte offsets instead of word indices.
-            match record_field(records,root,&path)? {
-                Expr::ArrayElement{array,index}=>Ok(Expr::AddressOfArrayElement {
-                    array,index,
-                }),
-                Expr::RecordField{array,byte_offset,bits:32}=>
-                    Ok(Expr::AddressOfRecordField{array,byte_offset,bits:32}),
-                _=>Err("VAR record actual must select a checked INTEGER leaf".into()),
-            }
-        }
-        _=>Err("VAR argument needs a checked scalar, INTEGER array element or INTEGER record field".into()),
-    };
-    Ok(LocatedExpr::at(arg.span.lo, kind?))
+    let kind=lower_checked_place(actual,names,arrays,records,pointers,functions,constants)?
+        .expression(true)?;
+    Ok(LocatedExpr::at(arg.span.lo,kind))
 }
 
 fn lower_call(d:&syntax::ast::Designator,
@@ -1183,41 +1214,11 @@ fn lower_expr_kind(expr: &OberonExpr, names: &HashMap<&str, usize>,
             }
         }
         ExprKind::Designator(d) if d.base.len()==1 && !d.sels.is_empty() &&
-            d.sels.iter().all(|sel|matches!(sel,syntax::ast::Selector::Field(_))) => {
-            let fields=d.sels.iter().map(|sel|match sel {
-                syntax::ast::Selector::Field(name)=>name.as_str(),
-                _=>unreachable!("guarded field selectors"),
-            }).collect::<Vec<_>>().join(".");
-            record_field(records,&d.base[0],&fields)
+            (d.sels.iter().all(|sel|matches!(sel,syntax::ast::Selector::Field(_))) ||
+             matches!(d.sels.as_slice(),[syntax::ast::Selector::Index(_)]))=>{
+            lower_checked_place(d,names,arrays,records,pointers,functions,constants)?
+                .expression(false)
         }
-        ExprKind::Designator(d) if d.base.len()==1 && d.sels.len()==1 => {
-            match &d.sels[0] {
-                syntax::ast::Selector::Field(field) => {
-                    record_field(records,&d.base[0],field)
-                }
-                syntax::ast::Selector::Index(indices) => {
-                    let (array,dims)=arrays.get(d.base[0].as_str())
-                        .ok_or_else(||format!("not a supported local array: {}",d.base[0]))?;
-                    if indices.len()!=dims.len() {
-                        return Err("fixed INTEGER array requires exactly one index per dimension".into());
-                    }
-                    let mut lowered=Vec::with_capacity(indices.len());
-                    for index in indices {
-                        lowered.push(lower_expr(index,names,arrays,records,pointers,functions,constants)?);
-                    }
-                    if dims.len()==1 {
-                        Ok(Expr::ArrayElement {
-                            array:*array,index:Box::new(lowered.remove(0)),
-                        })
-                    } else {
-                        Ok(Expr::MultiArrayElement {
-                            array:*array,indices:lowered,dims:dims.clone(),
-                        })
-                    }
-                }
-                _=>Err(format!("unsupported array selector at {}",d.span.lo)),
-            }
-        },
         ExprKind::Binary(op, a, b) => {
             let op = match op {
                 BinOp::Add => Op::Add,
