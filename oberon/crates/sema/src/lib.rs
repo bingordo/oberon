@@ -30,7 +30,25 @@ pub fn check_module_recovering_dialect(
     interfaces: &[Interface],
     dialect: Dialect,
 ) -> (Option<Module>, Vec<Diagnostic>) {
-    let (module, mut diags) = parse_with_diagnostics_dialect(input, dialect);
+    let (module, diags) = parse_with_diagnostics_dialect(input, dialect);
+    check_parsed_module(module, diags, interfaces)
+}
+
+/// Check the same parsed module while retaining the lexer's source line index.
+pub fn check_module_recovering_with_lines(
+    input: &str,
+    interfaces: &[Interface],
+) -> (Option<Module>, Vec<Diagnostic>, syntax::lexer::SourceLines) {
+    let (module, diagnostics, lines) = syntax::diag::parse_with_diagnostics_and_lines(input);
+    let (module, diagnostics) = check_parsed_module(module, diagnostics, interfaces);
+    (module, diagnostics, lines)
+}
+
+fn check_parsed_module(
+    module: Option<Module>,
+    mut diags: Vec<Diagnostic>,
+    interfaces: &[Interface],
+) -> (Option<Module>, Vec<Diagnostic>) {
     match module {
         Some(mut m) => {
             let (_, mut sem) = sema::Sema::check(&mut m, interfaces);

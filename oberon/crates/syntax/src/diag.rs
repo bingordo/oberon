@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use lalrpop_util::{ErrorRecovery, ParseError};
 
 use crate::ast::{Module, Span};
-use crate::lexer::{LexicalError, Token};
+use crate::lexer::{Lexer, LexicalError, SourceLines, Token};
 use crate::{Dialect, ParseErr};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,6 +261,22 @@ pub fn parse_with_diagnostics_dialect(
     input: &str,
     dialect: Dialect,
 ) -> (Option<Module>, Vec<Diagnostic>) {
+    parse_with_diagnostics_using_lexer(input, dialect, &mut dialect.lexer(input))
+}
+
+/// Parse once with source coordinates for consumers of checked AST spans.
+pub fn parse_with_diagnostics_and_lines(input: &str) -> (Option<Module>, Vec<Diagnostic>, SourceLines) {
+    let dialect = Dialect::Report;
+    let mut lexer = dialect.lexer(input).tracking_source_lines();
+    let (module, diagnostics) = parse_with_diagnostics_using_lexer(input, dialect, &mut lexer);
+    (module, diagnostics, lexer.into_source_lines())
+}
+
+fn parse_with_diagnostics_using_lexer<'input>(
+    input: &'input str,
+    dialect: Dialect,
+    lexer: &mut Lexer<'input>,
+) -> (Option<Module>, Vec<Diagnostic>) {
     let mut errors = Vec::new();
     let recovered = |errors: &Vec<ErrorRecovery<usize, Token<'_>, LexicalError>>| -> Vec<Diagnostic> {
         errors
@@ -282,7 +298,7 @@ pub fn parse_with_diagnostics_dialect(
             })
             .collect()
     };
-    match crate::oberon::CompilationUnitParser::new().parse(&mut errors, dialect.lexer(input)) {
+    match crate::oberon::CompilationUnitParser::new().parse(&mut errors, lexer) {
         Ok(module) => {
             let mut diags = recovered(&errors);
             // Statement-level recovery can still return a module with a broken

@@ -248,6 +248,27 @@ const KEYWORDS: &[(&str, Token<'static>)] = &[
     ("WHILE", Token::While),
 ];
 
+/// Byte-column lookup built incrementally by the lexer, including trivia.
+/// One entry per line, not per token or AST node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceLines {
+    starts: Vec<usize>,
+    consumed: usize,
+}
+
+impl SourceLines {
+    /// Resolve a checked byte offset in the lexed portion of the input.
+    pub fn line_col(&self, offset: u32) -> Option<(u32, u32)> {
+        let offset = offset as usize;
+        if offset > self.consumed {
+            return None;
+        }
+        let line = self.starts.partition_point(|&start| start <= offset);
+        Some((u32::try_from(line).ok()?,
+            u32::try_from(offset - self.starts[line - 1] + 1).ok()?))
+    }
+}
+
 pub struct Lexer<'input> {
     input: &'input str,
     b: &'input [u8],
@@ -258,6 +279,7 @@ pub struct Lexer<'input> {
     /// tokenize differently. This is the one extension that needs a switch
     /// rather than being additive.
     fold_keywords: bool,
+    source_lines: Option<SourceLines>,
 }
 
 impl<'input> Lexer<'input> {
@@ -268,6 +290,7 @@ impl<'input> Lexer<'input> {
             b: input.as_bytes(),
             pos: 0,
             fold_keywords: false,
+            source_lines: None,
         }
     }
 
@@ -278,6 +301,26 @@ impl<'input> Lexer<'input> {
             b: input.as_bytes(),
             pos: 0,
             fold_keywords: true,
+            source_lines: None,
+        }
+    }
+
+    /// Enable the line index before the first token is consumed.
+    pub(crate) fn tracking_source_lines(mut self) -> Self {
+        self.source_lines = Some(SourceLines { starts: vec![0], consumed: 0 });
+        self
+    }
+
+    /// Extract the accumulated index without reading the input again.
+    pub(crate) fn into_source_lines(self) -> SourceLines {
+        let mut lines = self.source_lines.expect("line tracking enabled");
+        lines.consumed = self.pos;
+        lines
+    }
+
+    fn record_newline(&mut self, next: usize) {
+        if let Some(lines) = &mut self.source_lines {
+            lines.starts.push(next);
         }
     }
 
@@ -293,7 +336,11 @@ impl<'input> Lexer<'input> {
     fn skip_trivia(&mut self) -> Result<(), LexicalError> {
         loop {
             match self.at(self.pos) {
-                b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => self.pos += 1,
+                b'\n' => {
+                    self.pos += 1;
+                    self.record_newline(self.pos);
+                }
+                b' ' | b'\t' | b'\r' | 0x0b | 0x0c => self.pos += 1,
                 b'(' if self.at(self.pos + 1) == b'*' => {
                     let start = self.pos;
                     self.pos += 2;
@@ -309,6 +356,9 @@ impl<'input> Lexer<'input> {
                             depth -= 1;
                             self.pos += 2;
                         } else {
+                            if self.at(self.pos) == b'\n' {
+                                self.record_newline(self.pos + 1);
+                            }
                             self.pos += 1;
                         }
                     }
@@ -450,6 +500,9 @@ impl<'input> Iterator for Lexer<'input> {
         if c == b'"' {
             let mut p = start + 1;
             while p < self.b.len() && self.b[p] != b'"' {
+                if self.b[p] == b'\n' {
+                    self.record_newline(p + 1);
+                }
                 p += 1;
             }
             if p >= self.b.len() {
