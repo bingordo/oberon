@@ -1,0 +1,18 @@
+name: DeepSeek startup probe (write)
+on:
+  pull_request_target:
+    types: [labeled]
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+  pull-requests: write
+  statuses: write
+jobs:
+  probe:
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'deepseek-startup-probe'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo "DeepSeek startup probe reached runner"
