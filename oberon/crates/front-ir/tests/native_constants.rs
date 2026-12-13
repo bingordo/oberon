@@ -19,15 +19,15 @@ fn module_and_procedure_constants_are_evaluated_by_checked_oberon_semantics() {
     assert_eq!(module.global_arrays[0].length,10);
     let f=&module.functions[0];
     assert_eq!(f.arrays[0].length,4);
-    assert!(matches!(&f.body[0],Stmt::AssignArray {
+    assert!(matches!(&f.body[0].kind,Stmt::AssignArray {
         array:0,index:Expr::Integer(2),value:Expr::Binary(..)
     }));
-    assert!(matches!(&f.body[1],Stmt::If {
+    assert!(matches!(&f.body[1].kind,Stmt::If {
         condition:Expr::Boolean(true),..
     }));
-    assert!(matches!(&f.body[2],Stmt::Return(Expr::Binary(..))));
+    assert!(matches!(&f.body[2].kind,Stmt::Return(Expr::Binary(..))));
     let init=module.initializer.as_ref().unwrap();
-    assert!(matches!(&init.body[0],Stmt::AssignArray {
+    assert!(matches!(&init.body[0].kind,Stmt::AssignArray {
         array:0,index:Expr::Integer(0),value:Expr::Integer(10)
     }));
 }
@@ -42,7 +42,7 @@ fn checker_constant_folding_accepts_wrapping_integer_expressions_and_named_bound
         END ConstOps.";
     let module=lower_module(source).unwrap();
     assert_eq!(module.global_arrays[0].length,6);
-    assert!(matches!(&module.functions[0].body[1],
+    assert!(matches!(&module.functions[0].body[1].kind,
         Stmt::Return(Expr::Binary(..))));
 }
 
