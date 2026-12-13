@@ -1,6 +1,6 @@
 use oberon_front_ir::{
     checked_scalar_interface,lower_module,lower_module_with_record_objects_and_interfaces,
-    render_interface,Expr,Stmt,
+    render_interface,Expr, LocatedExpr,Stmt,
 };
 
 const SOURCE:&str=r#"
@@ -34,14 +34,14 @@ fn checked_var_boolean_formals_are_addressed_without_losing_boolean_types() {
     assert_eq!(flip.parameter_by_ref,[true]);
     assert_eq!(flip.boolean_variables,[0,1]); // formal and private global
     assert!(flip.returns_boolean);
-    assert!(matches!(&flip.body[0].kind,Stmt::Assign {variable:0,value:Expr::Not(_)}));
+    assert!(matches!(&flip.body[0].kind,Stmt::Assign {variable:0,value:LocatedExpr { kind: Expr::Not(_), .. }}));
 
     let forward=&module.functions[1];
     assert_eq!(forward.parameter_by_ref,[true]);
-    assert!(matches!(&forward.body[0].kind,Stmt::Return(Expr::Call{
+    assert!(matches!(&forward.body[0].kind,Stmt::Return(LocatedExpr { kind: Expr::Call{
         name,args,boolean_arguments,returns_boolean:true,
-    }) if name=="Flip" && boolean_arguments==&[true]
-        && args==&[Expr::AddressOfScalar(0)]));
+    }, .. }) if name=="Flip" && boolean_arguments==&[true]
+        && matches!(args.as_slice(),[LocatedExpr { kind: Expr::AddressOfScalar(0), .. }])));
 
     let same=&module.functions[2];
     assert_eq!(same.parameter_by_ref,[true,true]);
@@ -49,17 +49,17 @@ fn checked_var_boolean_formals_are_addressed_without_losing_boolean_types() {
 
     let probe=&module.functions[3];
     assert_eq!(probe.boolean_variables,[1,2]); // local and global
-    assert!(matches!(&probe.body[2].kind,Stmt::If {condition:Expr::Call {
+    assert!(matches!(&probe.body[2].kind,Stmt::If {condition:LocatedExpr { kind: Expr::Call {
         args,boolean_arguments,..
-    },then_body,else_body}
-        if args==&[Expr::AddressOfScalar(1)] &&
+    }, .. },then_body,else_body}
+        if matches!(args.as_slice(),[LocatedExpr { kind: Expr::AddressOfScalar(1), .. }]) &&
            boolean_arguments==&[true] &&
            matches!(then_body.first().map(|s| &s.kind),Some(Stmt::If{
-               condition:Expr::Call{args,..},..
-           }) if args==&[Expr::AddressOfScalar(2)]) &&
+               condition:LocatedExpr { kind: Expr::Call{args,..}, .. },..
+           }) if matches!(args.as_slice(),[LocatedExpr { kind: Expr::AddressOfScalar(2), .. }])) &&
            matches!(else_body.first().map(|s| &s.kind),Some(Stmt::If{
-               condition:Expr::Call{args,..},..
-           }) if args==&[Expr::AddressOfScalar(2),Expr::AddressOfScalar(2)])));
+               condition:LocatedExpr { kind: Expr::Call{args,..}, .. },..
+           }) if matches!(args.as_slice(),[LocatedExpr { kind: Expr::AddressOfScalar(2), .. },LocatedExpr { kind: Expr::AddressOfScalar(2), .. }]))));
 }
 
 #[test]
@@ -90,8 +90,8 @@ END Consumer.
     assert_eq!(imported.boolean_parameters,[true]);
     assert!(imported.returns_boolean);
     assert!(matches!(&module.functions[0].body[1].kind,Stmt::If{
-        condition:Expr::ImportedCall{args,boolean_arguments,..},..
-    } if args==&[Expr::AddressOfScalar(1)] && boolean_arguments==&[true]));
+        condition:LocatedExpr { kind: Expr::ImportedCall{args,boolean_arguments,..}, .. },..
+    } if matches!(args.as_slice(),[LocatedExpr { kind: Expr::AddressOfScalar(1), .. }]) && boolean_arguments==&[true]));
 }
 
 #[test]

@@ -1,4 +1,4 @@
-use oberon_front_ir::{lower_module,Expr,Stmt};
+use oberon_front_ir::{lower_module,Expr, LocatedExpr,Stmt};
 
 #[test]
 fn private_new_pointer_fields_alias_and_zeroed_memory_are_checked() {
@@ -33,7 +33,7 @@ fn private_new_pointer_fields_alias_and_zeroed_memory_are_checked() {
     assert!(matches!(f.body[4].kind,Stmt::NewPointer{pointer:2,bytes:8}));
     assert!(matches!(f.body[5].kind,Stmt::AssignPointerField {
         pointer:2,byte_offset:4,bits:32,
-        value:Expr::PointerField {pointer:1,byte_offset:4,bits:32}
+        value:LocatedExpr { kind: Expr::PointerField {pointer:1,byte_offset:4,bits:32}, .. }
     }));
 }
 

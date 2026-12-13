@@ -1,6 +1,6 @@
 use oberon_front_ir::{
     checked_scalar_interface,lower_module_with_record_objects_and_interfaces,
-    parse_interface,render_interface,Expr,Stmt,
+    parse_interface,render_interface,Expr, LocatedExpr,Stmt,
 };
 
 const PROVIDER:&str=r#"
@@ -49,12 +49,12 @@ fn import_alias_resolves_to_defining_module_symbol_and_checked_var_modes() {
     assert_eq!(client.imported_procedures[1].parameter_by_ref,[true,false]);
     let body=&client.functions[0].body;
     assert!(matches!(&body[0].kind,Stmt::Assign {
-        value:Expr::ImportedCall{module,name,args,..},..
+        value:LocatedExpr { kind: Expr::ImportedCall{module,name,args,..}, .. },..
     } if module=="Arithmetic" && name=="Add" && args.len()==2));
     assert!(matches!(&body[1].kind,Stmt::Assign {
-        value:Expr::ImportedCall{module,name,args,..},..
+        value:LocatedExpr { kind: Expr::ImportedCall{module,name,args,..}, .. },..
     } if module=="Arithmetic" && name=="Bump"
-        && matches!(args.as_slice(),[Expr::AddressOfScalar(_),Expr::Integer(3)])));
+        && matches!(args.as_slice(),[LocatedExpr { kind: Expr::AddressOfScalar(_), .. },LocatedExpr { kind: Expr::Integer(3), .. }])));
 }
 
 #[test]

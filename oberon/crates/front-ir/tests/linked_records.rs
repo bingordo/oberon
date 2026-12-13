@@ -1,4 +1,4 @@
-use oberon_front_ir::{lower_module,lower_module_with_metadata,Expr,Stmt,CheckedRecordFieldType};
+use oberon_front_ir::{lower_module,lower_module_with_metadata,Expr, LocatedExpr,Stmt,CheckedRecordFieldType};
 
 const SOURCE:&str=r#"
 MODULE Linked;
@@ -46,9 +46,9 @@ fn recursive_pointer_record_is_finite_and_has_natural_offsets() {
         pointer:0,ref hops,byte_offset:0,bits:32,..
     } if hops==&[8]));
     assert!(matches!(&run.body[4].kind,Stmt::AssignPointerValue {
-        pointer:1,value:Expr::PointerValue {
+        pointer:1,value:LocatedExpr { kind: Expr::PointerValue {
             pointer:0,hops,byte_offset:Some(8),
-        }
+        }, .. }
     } if hops.is_empty()));
 }
 
@@ -76,7 +76,7 @@ END List.
         bits:64,..
     })));
     assert!(b.iter().any(|stmt|matches!(&stmt.kind,Stmt::If {
-        condition:Expr::PointerNullTest {equal:false,..},..
+        condition:LocatedExpr { kind: Expr::PointerNullTest {equal:false,..}, .. },..
     })));
 }
 

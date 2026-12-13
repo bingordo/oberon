@@ -1,4 +1,4 @@
-use oberon_front_ir::{lower_module,Expr,Stmt};
+use oberon_front_ir::{lower_module,Expr, LocatedExpr,Stmt};
 
 #[test]
 fn module_and_procedure_constants_are_evaluated_by_checked_oberon_semantics() {
@@ -20,15 +20,15 @@ fn module_and_procedure_constants_are_evaluated_by_checked_oberon_semantics() {
     let f=&module.functions[0];
     assert_eq!(f.arrays[0].length,4);
     assert!(matches!(&f.body[0].kind,Stmt::AssignArray {
-        array:0,index:Expr::Integer(2),value:Expr::Binary(..)
+        array:0,index:LocatedExpr { kind: Expr::Integer(2), .. },value:LocatedExpr { kind: Expr::Binary(..), .. }
     }));
     assert!(matches!(&f.body[1].kind,Stmt::If {
-        condition:Expr::Boolean(true),..
+        condition:LocatedExpr { kind: Expr::Boolean(true), .. },..
     }));
-    assert!(matches!(&f.body[2].kind,Stmt::Return(Expr::Binary(..))));
+    assert!(matches!(&f.body[2].kind,Stmt::Return(LocatedExpr { kind: Expr::Binary(..), .. })));
     let init=module.initializer.as_ref().unwrap();
     assert!(matches!(&init.body[0].kind,Stmt::AssignArray {
-        array:0,index:Expr::Integer(0),value:Expr::Integer(10)
+        array:0,index:LocatedExpr { kind: Expr::Integer(0), .. },value:LocatedExpr { kind: Expr::Integer(10), .. }
     }));
 }
 
@@ -43,7 +43,7 @@ fn checker_constant_folding_accepts_wrapping_integer_expressions_and_named_bound
     let module=lower_module(source).unwrap();
     assert_eq!(module.global_arrays[0].length,6);
     assert!(matches!(&module.functions[0].body[1].kind,
-        Stmt::Return(Expr::Binary(..))));
+        Stmt::Return(LocatedExpr { kind: Expr::Binary(..), .. })));
 }
 
 #[test]
