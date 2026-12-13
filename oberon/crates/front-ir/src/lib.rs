@@ -1022,7 +1022,7 @@ fn lower_var_scalar_actual(
         return Err("VAR scalar argument must select a checked local or global object".into());
     }
     let root=actual.base[0].as_str();
-    let kind = match actual.sels.as_slice() {
+    let kind: Result<Expr, String> = match actual.sels.as_slice() {
         []=>{
             let index=names.get(root)
                 .ok_or("VAR scalar argument is not an addressable checked object")?;
@@ -1067,8 +1067,8 @@ fn lower_var_scalar_actual(
             }
         }
         _=>Err("VAR argument needs a checked scalar, INTEGER array element or INTEGER record field".into()),
-    }?;
-    Ok(LocatedExpr::at(arg.span.lo, kind))
+    };
+    Ok(LocatedExpr::at(arg.span.lo, kind?))
 }
 
 fn lower_call(d:&syntax::ast::Designator,
