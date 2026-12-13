@@ -990,12 +990,47 @@ fn checked_array_length(
     }
 }
 
+/// The checked scalar type and passing mode are a single source-of-truth
+/// for local/imported calls. Legacy consumer vectors are projections only.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum ScalarType { Integer, Boolean }
+impl ScalarType {
+    fn from_name(name:&str)->Option<Self> {
+        match name {"INTEGER"=>Some(Self::Integer),"BOOLEAN"=>Some(Self::Boolean),_=>None}
+    }
+    fn is_boolean(self)->bool {self==Self::Boolean}
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum PassingMode { Value, Var }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct ScalarFormal {
+    ty:ScalarType,
+    mode:PassingMode,
+}
+impl ScalarFormal {
+    fn from_interface(text:&str)->Option<Self> {
+        let (mode,ty)=if let Some(ty)=text.strip_prefix("VAR ") {
+            (PassingMode::Var,ty)
+        } else {(PassingMode::Value,text)};
+        Some(Self {ty:ScalarType::from_name(ty)?,mode})
+    }
+    fn by_ref(self)->bool {self.mode==PassingMode::Var}
+    fn boolean(self)->bool {self.ty.is_boolean()}
+}
 #[derive(Clone,Debug)]
 struct CallSignature {
-    parameter_by_ref:Vec<bool>,
-    boolean_parameters:Vec<bool>,
-    returns_boolean:bool,
+    formals:Vec<ScalarFormal>,
+    result:ScalarType,
     module:Option<String>,
+}
+impl CallSignature {
+    fn parameter_by_ref(&self)->Vec<bool> {
+        self.formals.iter().map(|formal|formal.by_ref()).collect()
+    }
+    fn boolean_parameters(&self)->Vec<bool> {
+        self.formals.iter().map(|formal|formal.boolean()).collect()
+    }
+    fn returns_boolean(&self)->bool {self.result.is_boolean()}
 }
 
 /// A checked source designator for a scalar, indexed word or record leaf.
@@ -1120,12 +1155,12 @@ fn lower_call(d:&syntax::ast::Designator,
         syntax::ast::Selector::Args(args)=>args.as_deref().unwrap_or(&[]),
         _=>return Err("expected direct function call".into()),
     };
-    if raw_args.len()!=expected.parameter_by_ref.len() {
+    if raw_args.len()!=expected.formals.len() {
         return Err(format!("{symbol}: call argument count mismatch"));
     }
     let mut args=Vec::with_capacity(raw_args.len());
-    for (arg,&by_ref) in raw_args.iter().zip(&expected.parameter_by_ref) {
-        if by_ref {
+    for (arg,formal) in raw_args.iter().zip(&expected.formals) {
+        if formal.mode==PassingMode::Var {
             args.push(lower_var_scalar_actual(
                 arg,names,arrays,records,pointers,functions,constants)?);
         } else {
@@ -1135,14 +1170,14 @@ fn lower_call(d:&syntax::ast::Designator,
     if let Some(module)=&expected.module {
         Ok(Expr::ImportedCall {
             module:module.clone(),name:d.base[1].clone(),args,
-            boolean_arguments:expected.boolean_parameters.clone(),
-            returns_boolean:expected.returns_boolean,
+            boolean_arguments:expected.boolean_parameters(),
+            returns_boolean:expected.returns_boolean(),
         })
     } else {
         Ok(Expr::Call {
             name:symbol,args,
-            boolean_arguments:expected.boolean_parameters.clone(),
-            returns_boolean:expected.returns_boolean,
+            boolean_arguments:expected.boolean_parameters(),
+            returns_boolean:expected.returns_boolean(),
         })
     }
 }
@@ -1572,7 +1607,7 @@ pub fn lower_module_with_record_objects_and_interfaces(
         .map(|proc| proc.name.clone())
         .collect::<Vec<_>>();
     let mut imported_procedures=Vec::<ImportedProcedure>::new();
-    let mut imported_names=HashMap::<String,(String,Vec<bool>,Vec<bool>,bool)>::new();
+    let mut imported_names=HashMap::<String,CallSignature>::new();
     for import in &module.imports {
         let interface=interfaces.iter().find(|item|item.module==import.module)
             .ok_or("no checked source interface for imported module")?;
@@ -1581,30 +1616,24 @@ pub fn lower_module_with_record_objects_and_interfaces(
                 // Both scalar types use normalized 32-bit native ABI words;
                 // VAR formals pass pointers to those checked scalar homes.
                 // Aggregate formals remain out of scope.
-                let returns_boolean=match result.as_deref() {
-                    Some("INTEGER")=>false,
-                    Some("BOOLEAN")=>true,
-                    _=>continue,
-                };
-                let formals=params.iter().map(|p|match p.as_str() {
-                    "INTEGER"=>Some((false,false)),
-                    "VAR INTEGER"=>Some((true,false)),
-                    "BOOLEAN"=>Some((false,true)),
-                    "VAR BOOLEAN"=>Some((true,true)),
-                    _=>None,
-                }).collect::<Option<Vec<_>>>();
-                let Some(formals)=formals else {continue;};
+                let Some(result)=result.as_deref().and_then(ScalarType::from_name)
+                    else {continue};
+                let Some(formals)=params.iter().map(|p|
+                    ScalarFormal::from_interface(p)).collect::<Option<Vec<_>>>()
+                    else {continue};
                 if import.module==module.name || name.contains("__") {
                     return Err("unsupported or colliding imported scalar function".into());
                 }
-                let modes=formals.iter().map(|(by_ref,_)|*by_ref).collect::<Vec<_>>();
-                let bools=formals.iter().map(|(_,b)|*b).collect::<Vec<_>>();
-                imported_names.insert(format!("{}.{}",import.alias,name),
-                    (import.module.clone(),modes.clone(),bools.clone(),returns_boolean));
+                let signature=CallSignature {
+                    formals,result,module:Some(import.module.clone()),
+                };
                 imported_procedures.push(ImportedProcedure {
                     module:import.module.clone(),name:name.clone(),
-                    parameter_by_ref:modes,boolean_parameters:bools,returns_boolean,
+                    parameter_by_ref:signature.parameter_by_ref(),
+                    boolean_parameters:signature.boolean_parameters(),
+                    returns_boolean:signature.returns_boolean(),
                 });
+                imported_names.insert(format!("{}.{}",import.alias,name),signature);
             }
         }
     }
@@ -1735,57 +1764,52 @@ pub fn lower_module_with_record_objects_and_interfaces(
     // this map does not authorize forward references.
     let mut signatures=HashMap::<String,CallSignature>::new();
     for proc in &module.decls.procs {
-        let by_ref=proc.params.iter()
-            .flat_map(|section|std::iter::repeat_n(section.by_ref,section.names.len()))
-            .collect();
-        let bools=proc.params.iter().flat_map(|section|
-            std::iter::repeat_n(section.ty.base.as_slice()==["BOOLEAN"],section.names.len()))
-            .collect();
-        if signatures.insert(proc.name.clone(),CallSignature{
-            parameter_by_ref:by_ref,boolean_parameters:bools,
-            returns_boolean:matches!(proc.result.as_deref(),Some([ty]) if ty=="BOOLEAN"),
-            module:None,
+        let result=match proc.result.as_deref() {
+            Some([ty])=>ScalarType::from_name(ty),
+            _=>None,
+        }.ok_or_else(||format!(
+            "{}: only INTEGER and BOOLEAN results are supported",proc.name))?;
+        let mut formals=Vec::new();
+        for section in &proc.params {
+            if section.ty.open!=0 || section.ty.base.len()!=1 {
+                return Err(format!(
+                    "{}: only value/VAR INTEGER or BOOLEAN formals are supported",
+                    proc.name));
+            }
+            let ty=ScalarType::from_name(&section.ty.base[0])
+                .ok_or_else(||format!(
+                    "{}: only value/VAR INTEGER or BOOLEAN formals are supported",
+                    proc.name))?;
+            let formal=ScalarFormal {
+                ty,mode:if section.by_ref {PassingMode::Var} else {PassingMode::Value},
+            };
+            formals.extend(std::iter::repeat_n(formal,section.names.len()));
+        }
+        if signatures.insert(proc.name.clone(),CallSignature {
+            formals,result,module:None,
         }).is_some() {
             return Err(format!("duplicate procedure {}",proc.name));
         }
     }
-    for (name,(module,modes,bools,returns_boolean)) in imported_names {
-        if signatures.insert(name,CallSignature{
-            parameter_by_ref:modes,boolean_parameters:bools,returns_boolean,
-            module:Some(module),
-        }).is_some() {
+    for (name,signature) in imported_names {
+        if signatures.insert(name,signature).is_some() {
             return Err("ambiguous imported procedure declaration".into());
         }
     }
     let mut functions = Vec::new();
     for proc in &module.decls.procs {
-        let returns_boolean=match proc.result.as_deref() {
-            Some([ty]) if ty=="INTEGER"=>false,
-            Some([ty]) if ty=="BOOLEAN"=>true,
-            _=>return Err(format!(
-                "{}: only INTEGER and BOOLEAN results are supported",proc.name)),
-        };
+        let signature=signatures.get(&proc.name)
+            .expect("checked local procedure signature");
+        let returns_boolean=signature.returns_boolean();
         if !proc.decls.procs.is_empty() || !proc.decls.types.is_empty() {
             return Err(format!("{}: nested procedures or types unsupported",proc.name));
         }
         let proc_constants=checked_constants(&proc.decls.consts,&module_constants)?;
-        let mut parameters = Vec::new();
-        let mut parameter_by_ref=Vec::new();
-        let mut boolean_parameters=Vec::new();
-        for section in &proc.params {
-            let is_boolean=section.ty.base.as_slice()==["BOOLEAN"];
-            let is_integer=section.ty.base.as_slice()==["INTEGER"];
-            if section.ty.open!=0 || !(is_integer || is_boolean) {
-                return Err(format!(
-                    "{}: only value/VAR INTEGER or BOOLEAN formals are supported",
-                    proc.name));
-            }
-            for (name,_) in &section.names {
-                parameters.push(name.clone());
-                parameter_by_ref.push(section.by_ref);
-                boolean_parameters.push(is_boolean);
-            }
-        }
+        let parameters=proc.params.iter()
+            .flat_map(|section|section.names.iter().map(|(name,_)|name.clone()))
+            .collect::<Vec<_>>();
+        let parameter_by_ref=signature.parameter_by_ref();
+        let boolean_parameters=signature.boolean_parameters();
         let mut locals = Vec::new();
         let mut boolean_locals = Vec::<String>::new();
         let mut fixed_arrays = Vec::new();
