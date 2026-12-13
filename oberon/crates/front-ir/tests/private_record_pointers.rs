@@ -22,16 +22,16 @@ fn private_new_pointer_fields_alias_and_zeroed_memory_are_checked() {
     assert_eq!(module.pointer_globals[0].bytes,8);
     let f=&module.functions[0];
     assert_eq!(f.pointer_locals.len(),2);
-    assert!(matches!(f.body[0],Stmt::NewPointer{pointer:0,bytes:8}));
-    assert!(matches!(f.body[1],Stmt::AssignPointerField {
+    assert!(matches!(f.body[0].kind,Stmt::NewPointer{pointer:0,bytes:8}));
+    assert!(matches!(f.body[1].kind,Stmt::AssignPointerField {
         pointer:0,byte_offset:0,bits:8,..
     }));
-    assert!(matches!(f.body[2],Stmt::AssignPointerField {
+    assert!(matches!(f.body[2].kind,Stmt::AssignPointerField {
         pointer:0,byte_offset:4,bits:32,..
     }));
-    assert!(matches!(f.body[3],Stmt::AssignPointer{pointer:1,source:Some(0)}));
-    assert!(matches!(f.body[4],Stmt::NewPointer{pointer:2,bytes:8}));
-    assert!(matches!(f.body[5],Stmt::AssignPointerField {
+    assert!(matches!(f.body[3].kind,Stmt::AssignPointer{pointer:1,source:Some(0)}));
+    assert!(matches!(f.body[4].kind,Stmt::NewPointer{pointer:2,bytes:8}));
+    assert!(matches!(f.body[5].kind,Stmt::AssignPointerField {
         pointer:2,byte_offset:4,bits:32,
         value:Expr::PointerField {pointer:1,byte_offset:4,bits:32}
     }));
@@ -47,7 +47,7 @@ fn named_private_pointer_can_be_cleared_and_reallocated() {
         END Clear.";
     let m=lower_module(source).unwrap();
     let f=&m.functions[0];
-    assert!(matches!(f.body[2],Stmt::AssignPointer{pointer:0,source:None}));
+    assert!(matches!(f.body[2].kind,Stmt::AssignPointer{pointer:0,source:None}));
 }
 
 #[test]

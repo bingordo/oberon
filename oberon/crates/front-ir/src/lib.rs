@@ -155,7 +155,7 @@ pub struct Function {
     /// Ordered module globals. Variable indexes after parameters and
     /// local scalar variables refer to this list (never to frame slots).
     pub globals: Vec<String>,
-    pub body: Vec<Stmt>,
+    pub body: Vec<LocatedStmt>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -262,6 +262,21 @@ pub enum Op {
     Eq, Ne, Lt, Le, Gt, Ge,
 }
 
+/// A checked projected statement with the original source byte offset.
+/// Synthetic expansions reuse the originating statement or condition, and
+/// nested source statements keep their own coordinates without a side table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocatedStmt {
+    pub source_offset: u32,
+    pub kind: Stmt,
+}
+
+impl LocatedStmt {
+    fn new(source_offset: u32, kind: Stmt) -> Self {
+        Self { source_offset, kind }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Stmt {
     Assign { variable: usize, value: Expr },
@@ -295,8 +310,8 @@ pub enum Stmt {
     Return(Expr),
     /// Evaluate a procedure call for its effect, ignoring its result.
     Call(Expr),
-    If { condition: Expr, then_body: Vec<Stmt>, else_body: Vec<Stmt> },
-    While { condition: Expr, body: Vec<Stmt> },
+    If { condition: Expr, then_body: Vec<LocatedStmt>, else_body: Vec<LocatedStmt> },
+    While { condition: Expr, body: Vec<LocatedStmt> },
 }
 
 // Private homogeneous INTEGER records now use contiguous checked memory,
@@ -1285,7 +1300,7 @@ fn lower_stmts(stmts: &[OberonStmt], names: &HashMap<&str, usize>,
               records: &RecordObjects,
               pointers:&PointerContext<'_>,
               functions:&HashMap<String,CallSignature>,
-              constants:&CheckedConstants) -> Result<Vec<Stmt>, String>
+              constants:&CheckedConstants) -> Result<Vec<LocatedStmt>, String>
 {
     let mut out = Vec::new();
     for s in stmts {
@@ -1308,25 +1323,25 @@ fn lower_stmts(stmts: &[OberonStmt], names: &HashMap<&str, usize>,
                 if actual.sels.is_empty() {
                     let (pointer,object)=pointers.objects.get(&actual.base[0])
                         .ok_or("NEW needs a checked private pointer variable")?;
-                    out.push(Stmt::NewPointer {pointer:*pointer,bytes:object.bytes});
+                    out.push(LocatedStmt::new(s.span.lo, Stmt::NewPointer {pointer:*pointer,bytes:object.bytes}));
                 } else {
                     let access=resolve_pointer_access(actual,pointers.objects,pointers.targets)?;
                     let record=access.target
                         .ok_or("NEW target field must have pointer-to-record type")?;
                     let shape=pointers.targets.get(&record)
                         .ok_or("NEW target record layout missing")?;
-                    out.push(Stmt::NewPointerLink {
+                    out.push(LocatedStmt::new(s.span.lo, Stmt::NewPointerLink {
                         pointer:access.root,hops:access.hops,
                         byte_offset:access.offset,bytes:shape.bytes,
-                    });
+                    }));
                 }
             }
             StmtKind::Call(d) => {
                 if let Some(stmt)=lower_inc_dec(d,names,arrays,records,pointers,functions,constants)? {
-                    out.push(stmt);
+                    out.push(LocatedStmt::new(s.span.lo, stmt));
                 } else {
-                    out.push(Stmt::Call(lower_call(
-                        d,names,arrays,records,pointers,functions,constants)?));
+                    out.push(LocatedStmt::new(s.span.lo, Stmt::Call(lower_call(
+                        d,names,arrays,records,pointers,functions,constants)?)));
                 }
             },
             StmtKind::Assign { target, value } if target.sels.is_empty() &&
@@ -1339,29 +1354,29 @@ fn lower_stmts(stmts: &[OberonStmt], names: &HashMap<&str, usize>,
                         }
                         if let Expr::PointerValue {pointer:from,hops,byte_offset:None}=&source {
                             if hops.is_empty() {
-                                out.push(Stmt::AssignPointer {
+                                out.push(LocatedStmt::new(s.span.lo, Stmt::AssignPointer {
                                     pointer:*pointer,source:Some(*from),
-                                });
+                                }));
                             } else {
-                                out.push(Stmt::AssignPointerValue {
+                                out.push(LocatedStmt::new(s.span.lo, Stmt::AssignPointerValue {
                                     pointer:*pointer,value:source,
-                                });
+                                }));
                             }
                         } else {
-                            out.push(Stmt::AssignPointerValue {
+                            out.push(LocatedStmt::new(s.span.lo, Stmt::AssignPointerValue {
                                 pointer:*pointer,value:source,
-                            });
+                            }));
                         }
                     } else {
-                        out.push(Stmt::AssignPointer {pointer:*pointer,source:None});
+                        out.push(LocatedStmt::new(s.span.lo, Stmt::AssignPointer {pointer:*pointer,source:None}));
                     }
                 } else if let Some(copies)=lower_record_copy(target,value,records)? {
-                    out.extend(copies);
+                    out.extend(copies.into_iter().map(|kind| LocatedStmt::new(s.span.lo, kind)));
                 } else {
                     let variable=names.get(target.base[0].as_str()).copied()
                         .ok_or_else(||format!("unknown local or parameter: {}",target.base[0]))?;
-                    out.push(Stmt::Assign {variable,value:
-                        lower_expr(value,names,arrays,records,pointers,functions,constants)?});
+                    out.push(LocatedStmt::new(s.span.lo, Stmt::Assign {variable,value:
+                        lower_expr(value,names,arrays,records,pointers,functions,constants)?}));
                 }
             }
             StmtKind::Assign {target,value} if target.base.len()==1 &&
@@ -1377,35 +1392,35 @@ fn lower_stmts(stmts: &[OberonStmt], names: &HashMap<&str, usize>,
                     lower_expr(value,names,arrays,records,pointers,functions,constants)?
                 };
                 if access.hops.is_empty() && access.bits!=64 {
-                    out.push(Stmt::AssignPointerField {
+                    out.push(LocatedStmt::new(s.span.lo, Stmt::AssignPointerField {
                         pointer:access.root,byte_offset:access.offset,
                         bits:access.bits,value:val,
-                    });
+                    }));
                 } else {
-                    out.push(Stmt::AssignPointerChainField {
+                    out.push(LocatedStmt::new(s.span.lo, Stmt::AssignPointerChainField {
                         pointer:access.root,hops:access.hops,
                         byte_offset:access.offset,bits:access.bits,value:val,
-                    });
+                    }));
                 }
             }
             StmtKind::Assign { target, value } if target.base.len()==1 &&
                 !target.sels.is_empty() &&
                 target.sels.iter().all(|sel|matches!(sel,syntax::ast::Selector::Field(_))) => {
                 if let Some(copies)=lower_record_copy(target,value,records)? {
-                    out.extend(copies);
+                    out.extend(copies.into_iter().map(|kind| LocatedStmt::new(s.span.lo, kind)));
                 } else {
                     let fields=record_selector_path(target)
                         .ok_or("unsupported record selector")?;
-                    out.push(record_store(records,&target.base[0],&fields,
-                        lower_expr(value,names,arrays,records,pointers,functions,constants)?)?);
+                    out.push(LocatedStmt::new(s.span.lo, record_store(records,&target.base[0],&fields,
+                        lower_expr(value,names,arrays,records,pointers,functions,constants)?)?));
                 }
             }
             StmtKind::Assign { target, value } if target.base.len()==1 &&
                                                     target.sels.len()==1 => {
                 match &target.sels[0] {
                     syntax::ast::Selector::Field(field) => {
-                        out.push(record_store(records,&target.base[0],field,
-                            lower_expr(value,names,arrays,records,pointers,functions,constants)?)?);
+                        out.push(LocatedStmt::new(s.span.lo, record_store(records,&target.base[0],field,
+                            lower_expr(value,names,arrays,records,pointers,functions,constants)?)?));
                     }
                     syntax::ast::Selector::Index(indices) => {
                         let (array,dims)=arrays.get(target.base[0].as_str())
@@ -1419,20 +1434,20 @@ fn lower_stmts(stmts: &[OberonStmt], names: &HashMap<&str, usize>,
                         }
                         let value=lower_expr(value,names,arrays,records,pointers,functions,constants)?;
                         if dims.len()==1 {
-                            out.push(Stmt::AssignArray {
+                            out.push(LocatedStmt::new(s.span.lo, Stmt::AssignArray {
                                 array:*array,index:lowered.remove(0),value,
-                            });
+                            }));
                         } else {
-                            out.push(Stmt::AssignMultiArray {
+                            out.push(LocatedStmt::new(s.span.lo, Stmt::AssignMultiArray {
                                 array:*array,indices:lowered,dims:dims.clone(),value,
-                            });
+                            }));
                         }
                     }
                     _=>return Err(format!("unsupported array assignment at {}",s.span.lo)),
                 }
             }
             StmtKind::Return(Some(e)) =>
-                out.push(Stmt::Return(lower_expr(e,names,arrays,records,pointers,functions,constants)?)),
+                out.push(LocatedStmt::new(s.span.lo, Stmt::Return(lower_expr(e,names,arrays,records,pointers,functions,constants)?))),
             StmtKind::If { arms, els } => {
                 if arms.is_empty() { return Err("IF with no arm".into()); }
                 let mut tail = match els {
@@ -1441,20 +1456,20 @@ fn lower_stmts(stmts: &[OberonStmt], names: &HashMap<&str, usize>,
                 };
                 // ELSIF is lowered into a nested IF in the previous else arm.
                 for (condition, body) in arms.iter().rev() {
-                    tail = vec![Stmt::If {
+                    tail = vec![LocatedStmt::new(condition.span.lo, Stmt::If {
                         condition: lower_expr(condition,names,arrays,records,pointers,functions,constants)?,
                         then_body: lower_stmts(body,names,arrays,records,pointers,functions,constants)?,
                         else_body: tail,
-                    }];
+                    })];
                 }
                 out.extend(tail);
             }
             StmtKind::While { arms } if arms.len() == 1 => {
                 let (condition, body) = &arms[0];
-                out.push(Stmt::While {
+                out.push(LocatedStmt::new(s.span.lo, Stmt::While {
                     condition: lower_expr(condition,names,arrays,records,pointers,functions,constants)?,
                     body: lower_stmts(body,names,arrays,records,pointers,functions,constants)?,
-                });
+                }));
             }
             StmtKind::Repeat { body, until } => {
                 // Execute the body unconditionally once, and then evaluate
@@ -1464,11 +1479,11 @@ fn lower_stmts(stmts: &[OberonStmt], names: &HashMap<&str, usize>,
                 let repeated = lower_stmts(body,names,arrays,records,pointers,functions,constants)?;
                 let condition = lower_expr(until,names,arrays,records,pointers,functions,constants)?;
                 out.extend(repeated.clone());
-                out.push(Stmt::While {
+                out.push(LocatedStmt::new(until.span.lo, Stmt::While {
                     condition: Expr::Binary(Op::Eq,Box::new(condition),
                                             Box::new(Expr::Boolean(false))),
                     body: repeated,
-                });
+                }));
             }
             _ => return Err(format!("unsupported Oberon statement at {}", s.span.lo)),
         }
@@ -1922,8 +1937,8 @@ pub fn lower_module_with_record_objects_and_interfaces(
 /// Conservative structured return guarantee. WHILE may execute zero
 /// times, while REPEAT is projected as an unconditional body followed by
 /// WHILE. An IF guarantees a return only if every arm does.
-fn definitely_returns(body: &[Stmt]) -> bool {
-    body.iter().any(|stmt| match stmt {
+fn definitely_returns(body: &[LocatedStmt]) -> bool {
+    body.iter().any(|stmt| match &stmt.kind {
         Stmt::Return(_) => true,
         Stmt::If { then_body, else_body, .. } =>
             definitely_returns(then_body) && definitely_returns(else_body),
@@ -1931,8 +1946,8 @@ fn definitely_returns(body: &[Stmt]) -> bool {
     })
 }
 
-fn contains_return(body: &[Stmt]) -> bool {
-    body.iter().any(|s| match s {
+fn contains_return(body: &[LocatedStmt]) -> bool {
+    body.iter().any(|s| match &s.kind {
         Stmt::Return(_) => true,
         Stmt::If { then_body, else_body, .. } =>
             contains_return(then_body) || contains_return(else_body),
@@ -1970,14 +1985,14 @@ mod tests {
         let f = &module.functions[0];
         assert_eq!(f.locals, ["sum"]);
         assert_eq!(f.arrays, [ArrayLocal{name:"tmp".into(),length:2}]);
-        assert!(matches!(&f.body[0], Stmt::AssignArray {
+        assert!(matches!(&f.body[0].kind, Stmt::AssignArray {
             array:0,index:Expr::Integer(0),value:Expr::Variable(0),
         }));
-        assert!(matches!(&f.body[1], Stmt::AssignArray {
+        assert!(matches!(&f.body[1].kind, Stmt::AssignArray {
             array:0,index:Expr::Integer(1),
             value:Expr::ArrayElement {array:1,index,..}
         } if matches!(index.as_ref(), Expr::Integer(0))));
-        assert!(matches!(&module.initializer.as_ref().unwrap().body[0],
+        assert!(matches!(&module.initializer.as_ref().unwrap().body[0].kind,
                          Stmt::AssignArray {array:0,index:Expr::Integer(0),
                              value:Expr::Integer(7)}));
     }
@@ -2003,8 +2018,8 @@ mod tests {
         let f=&m.functions[0];
         assert_eq!(f.arrays.len(),2);
         assert_eq!(f.arrays[0].length,3);
-        assert_eq!(f.body.iter().filter(|s|matches!(s,Stmt::AssignArray{..})).count(),12);
-        assert!(matches!(f.body.last(),Some(Stmt::Return(_))));
+        assert_eq!(f.body.iter().filter(|s|matches!(&s.kind,Stmt::AssignArray{..})).count(),12);
+        assert!(matches!(f.body.last().map(|s| &s.kind),Some(Stmt::Return(_))));
     }
 
     #[test]
@@ -2028,18 +2043,18 @@ mod tests {
         assert_eq!(m.global_arrays[1].length,3);
         let f=&m.functions[0];
         assert_eq!(f.arrays,[ArrayLocal{name:"q".into(),length:3}]);
-        assert!(matches!(&f.body[0],Stmt::AssignArray {
+        assert!(matches!(&f.body[0].kind,Stmt::AssignArray {
             array:0,index:Expr::Integer(0),..
         }));
         // Inherited field b keeps offset 1; derived-only c is at offset 2.
-        assert!(matches!(&f.body[1],Stmt::AssignArray {
+        assert!(matches!(&f.body[1].kind,Stmt::AssignArray {
             array:0,index:Expr::Integer(1),..
         }));
-        assert!(matches!(&f.body[2],Stmt::AssignArray {
+        assert!(matches!(&f.body[2].kind,Stmt::AssignArray {
             array:0,index:Expr::Integer(2),..
         }));
         // 3 source stores + 3 derived copies + only 2 base-prefix copies.
-        assert_eq!(f.body.iter().filter(|stmt|matches!(stmt,Stmt::AssignArray{..})).count(),8);
+        assert_eq!(f.body.iter().filter(|stmt|matches!(&stmt.kind,Stmt::AssignArray{..})).count(),8);
         let invalid="MODULE Bad;
             TYPE Base = RECORD x: INTEGER END;
                  Child = RECORD (Base) y: INTEGER END;
@@ -2075,14 +2090,14 @@ mod tests {
         let f=&m.functions[0];
         assert_eq!(f.arrays,[ArrayLocal{name:"local".into(),length:6}]);
         for (offset, stmt) in f.body.iter().enumerate().take(6) {
-            assert!(matches!(stmt,
+            assert!(matches!(&stmt.kind,
                 Stmt::AssignArray{array:0,index:Expr::Integer(i),..}
                 if *i==offset as i32));
         }
-        assert!(matches!(&f.body[6],
+        assert!(matches!(&f.body[6].kind,
             Stmt::AssignArray {array:1,index:Expr::Integer(0),
                 value:Expr::ArrayElement{array:0,..}}));
-        assert!(matches!(&f.body[7],
+        assert!(matches!(&f.body[7].kind,
             Stmt::AssignArray {array:1,index:Expr::Integer(4),
                 value:Expr::ArrayElement{array:0,..}}));
     }
@@ -2109,19 +2124,19 @@ mod tests {
         let f=&module.functions[0];
         assert_eq!(f.arrays[0].length,5);
         assert_eq!(f.arrays[1].length,2);
-        assert_eq!(f.body.iter().filter(|s|matches!(s,Stmt::AssignArray{..})).count(),12);
+        assert_eq!(f.body.iter().filter(|s|matches!(&s.kind,Stmt::AssignArray{..})).count(),12);
         // Read from separate[0], write into tree[0].
-        assert!(matches!(&f.body[2],Stmt::AssignArray {
+        assert!(matches!(&f.body[2].kind,Stmt::AssignArray {
             array:0,index:Expr::Integer(0),
             value:Expr::ArrayElement{array:1,index,..}
         } if matches!(index.as_ref(),Expr::Integer(0))));
         // For a same-object copy to a higher address the memmove-safe
         // direction is right[1] := left[1], then right[0] := left[0].
-        assert!(matches!(&f.body[4],Stmt::AssignArray {
+        assert!(matches!(&f.body[4].kind,Stmt::AssignArray {
             array:0,index:Expr::Integer(3),
             value:Expr::ArrayElement{array:0,index,..}
         } if matches!(index.as_ref(),Expr::Integer(1))));
-        assert!(matches!(&f.body[5],Stmt::AssignArray {
+        assert!(matches!(&f.body[5].kind,Stmt::AssignArray {
             array:0,index:Expr::Integer(2),
             value:Expr::ArrayElement{array:0,index,..}
         } if matches!(index.as_ref(),Expr::Integer(0))));
@@ -2200,10 +2215,10 @@ mod tests {
         assert!(init.parameters.is_empty()&&init.locals.is_empty()&&init.arrays.is_empty());
         assert_eq!(init.globals,["counter"]);
         assert_eq!(init.global_arrays[0].length,4);
-        assert!(matches!(&init.body[0],Stmt::Assign{variable:0,
+        assert!(matches!(&init.body[0].kind,Stmt::Assign{variable:0,
             value:Expr::Call{name,args,..}} if name=="Twice"&&args.len()==1));
-        assert!(matches!(&init.body[1],Stmt::AssignArray{array:0,..}));
-        assert!(matches!(&init.body[2],Stmt::If{..}));
+        assert!(matches!(&init.body[1].kind,Stmt::AssignArray{array:0,..}));
+        assert!(matches!(&init.body[2].kind,Stmt::If{..}));
         assert!(module.functions.iter().all(|f|f.name!="__module_init"));
     }
 
@@ -2217,7 +2232,7 @@ mod tests {
             END M.";
         let init=lower_module(source).unwrap();
         assert!(matches!(init.initializer.unwrap().body.as_slice(),
-            [Stmt::Assign{variable:0,value:Expr::Integer(47)}]));
+            [LocatedStmt { kind: Stmt::Assign{variable:0,value:Expr::Integer(47)}, .. }]));
         let invalid="MODULE M; VAR n*: INTEGER;
             BEGIN n := TRUE END M.";
         assert!(lower_module(invalid).is_err());
@@ -2233,7 +2248,7 @@ mod tests {
         END Calls.";
         let module=lower_module(src).unwrap();
         assert_eq!(module.functions.len(),2);
-        assert!(matches!(&module.functions[1].body[0],
+        assert!(matches!(&module.functions[1].body[0].kind,
             Stmt::Return(Expr::Call{name,args,..}) if
                 name=="Add" && args.len()==2));
         // The semantic checker follows Oberon's declaration-order rule:
@@ -2265,7 +2280,7 @@ mod tests {
             BEGIN RETURN x + y * 3 END Sum; END Math.").unwrap();
         assert_eq!(m.name, "Math");
         assert_eq!(m.functions[0].parameters, ["x", "y"]);
-        assert!(matches!(m.functions[0].body[0], Stmt::Return(Expr::Binary(Op::Add, _, _))));
+        assert!(matches!(m.functions[0].body[0].kind, Stmt::Return(Expr::Binary(Op::Add, _, _))));
     }
 
     #[test]
@@ -2293,8 +2308,8 @@ mod tests {
         let m = lower_module(src).unwrap();
         let body = &m.functions[0].body;
         assert_eq!(body.len(), 4);
-        assert!(matches!(&body[1], Stmt::Assign { .. }));
-        assert!(matches!(&body[2], Stmt::While {
+        assert!(matches!(&body[1].kind, Stmt::Assign { .. }));
+        assert!(matches!(&body[2].kind, Stmt::While {
             condition: Expr::Binary(Op::Eq, _, rhs), body: repeated,
         } if **rhs == Expr::Boolean(false) &&
              repeated.as_slice() == &body[1..2]));
@@ -2320,17 +2335,17 @@ mod tests {
             RETURN a[1]+i END One; END Updates.";
         let m=lower_module(src).unwrap();
         let body=&m.functions[0].body;
-        assert!(matches!(&body[1], Stmt::Assign{
+        assert!(matches!(&body[1].kind, Stmt::Assign{
             value:Expr::Binary(Op::Add,_,step),..
         } if **step==Expr::Integer(1)));
-        assert!(matches!(&body[2], Stmt::Assign{
+        assert!(matches!(&body[2].kind, Stmt::Assign{
             value:Expr::Binary(Op::Sub,_,step),..
         } if **step==Expr::Integer(2)));
-        assert!(matches!(&body[3], Stmt::UpdateArray{
+        assert!(matches!(&body[3].kind, Stmt::UpdateArray{
             index:Expr::Integer(1),step:Expr::Variable(_),
             decrement:false,..
         }));
-        assert!(matches!(&body[4], Stmt::UpdateArray{
+        assert!(matches!(&body[4].kind, Stmt::UpdateArray{
             index:Expr::Integer(1),step:Expr::Integer(1),
             decrement:true,..
         }));
@@ -2352,11 +2367,11 @@ mod tests {
             RETURN a[1,2]+b[1,2,3] END F; END Updates.";
         let m=lower_module(src).unwrap();
         let body=&m.functions[0].body;
-        assert!(matches!(&body[0], Stmt::UpdateMultiArray{
+        assert!(matches!(&body[0].kind, Stmt::UpdateMultiArray{
             indices,dims,step:Expr::Variable(0),decrement:false,..
         } if dims==&[2,3] && indices==&[
             Expr::Integer(1),Expr::Integer(2)]));
-        assert!(matches!(&body[1], Stmt::UpdateMultiArray{
+        assert!(matches!(&body[1].kind, Stmt::UpdateMultiArray{
             indices,dims,step:Expr::Integer(1),decrement:true,..
         } if dims==&[2,3,4] && indices==&[
             Expr::Integer(1),Expr::Integer(2),Expr::Integer(3)]));
@@ -2387,12 +2402,12 @@ mod tests {
         assert!(m.functions[1].returns_boolean);
         assert_eq!(m.functions[2].boolean_variables,[0]);
         assert!(!m.functions[2].returns_boolean);
-        assert!(matches!(&m.functions[3].body[0], Stmt::Assign{
+        assert!(matches!(&m.functions[3].body[0].kind, Stmt::Assign{
             value:Expr::Binary(Op::And,_,rhs),..
         } if matches!(&**rhs,Expr::Call{
             returns_boolean:true,boolean_arguments,args,..
         } if boolean_arguments==&[false] && args.len()==1)));
-        assert!(matches!(&m.functions[3].body[1], Stmt::If{
+        assert!(matches!(&m.functions[3].body[1].kind, Stmt::If{
             condition:Expr::Call{
                 returns_boolean:true,boolean_arguments,args,..
             },..
@@ -2418,7 +2433,7 @@ mod tests {
         assert_eq!(module.imported_procedures.len(),1);
         assert_eq!(module.imported_procedures[0].boolean_parameters,[false,true]);
         assert!(module.imported_procedures[0].returns_boolean);
-        assert!(matches!(&module.functions[0].body[0],Stmt::If {
+        assert!(matches!(&module.functions[0].body[0].kind,Stmt::If {
             condition:Expr::ImportedCall{
                 returns_boolean:true,boolean_arguments,args,..
             },..
@@ -2454,13 +2469,13 @@ mod tests {
         assert_eq!(m.functions[0].locals,["p","q","x"]);
         assert_eq!(m.functions[0].boolean_variables,[1,2,4]);
         assert_eq!(m.initializer.as_ref().unwrap().boolean_variables,[0]);
-        assert!(matches!(&m.functions[0].body[0],Stmt::Assign{
+        assert!(matches!(&m.functions[0].body[0].kind,Stmt::Assign{
             variable:1,value:Expr::Binary(Op::And,_,_)
         }));
-        assert!(matches!(&m.functions[0].body[1],Stmt::Assign{
+        assert!(matches!(&m.functions[0].body[1].kind,Stmt::Assign{
             variable:4,value:Expr::Binary(Op::Or,_,_)
         }));
-        assert!(matches!(&m.functions[0].body[2],Stmt::Assign{
+        assert!(matches!(&m.functions[0].body[2].kind,Stmt::Assign{
             variable:2,value:Expr::Binary(Op::Or,left,_)
         } if matches!(&**left,Expr::Not(_))));
     }
@@ -2493,7 +2508,7 @@ mod tests {
         // native signature without eager evaluation.
         let with_boolean_call=lower_module(src).unwrap();
         assert!(with_boolean_call.functions[0].returns_boolean);
-        assert!(matches!(&with_boolean_call.functions[1].body[0],
+        assert!(matches!(&with_boolean_call.functions[1].body[0].kind,
             Stmt::If {
                 condition:Expr::Binary(Op::And,_,right),..
             } if matches!(&**right,Expr::Call{returns_boolean:true,..})));
@@ -2506,11 +2521,11 @@ mod tests {
             END Run; END Logic.";
         let module=lower_module(src).unwrap();
         let body=&module.functions[0].body;
-        assert!(matches!(&body[0],Stmt::If {
+        assert!(matches!(&body[0].kind,Stmt::If {
             condition:Expr::Binary(Op::And,_,_),..
         }));
-        let Stmt::If{else_body,..}=&body[0] else {unreachable!()};
-        assert!(matches!(&else_body[0],Stmt::If{
+        let Stmt::If{else_body,..}=&body[0].kind else {unreachable!()};
+        assert!(matches!(&else_body[0].kind,Stmt::If{
             condition:Expr::Binary(Op::Or,_,_),..
         }));
     }
@@ -2526,10 +2541,10 @@ mod tests {
                 RETURN i END Run; END Logic.";
         let module=lower_module(src).unwrap();
         let body=&module.functions[0].body;
-        assert!(matches!(&body[1],Stmt::While{
+        assert!(matches!(&body[1].kind,Stmt::While{
             condition:Expr::Binary(Op::And,left,_),..
         } if matches!(&**left,Expr::Not(_))));
-        assert!(matches!(&body[3],Stmt::While{
+        assert!(matches!(&body[3].kind,Stmt::While{
             condition:Expr::Binary(Op::Eq,left,right),..
         } if matches!(&**left,Expr::Binary(Op::Or,_,_))
             && **right==Expr::Boolean(false)));
@@ -2545,10 +2560,10 @@ mod tests {
             END Quotients.";
         let m = lower_module(source).unwrap();
         assert_eq!(m.functions.len(), 2);
-        assert!(matches!(&m.functions[0].body[0],
+        assert!(matches!(&m.functions[0].body[0].kind,
             Stmt::Return(Expr::Binary(Op::Div, lhs, rhs))
             if **lhs == Expr::Variable(0) && **rhs == Expr::Variable(1)));
-        assert!(matches!(&m.functions[1].body[0],
+        assert!(matches!(&m.functions[1].body[0].kind,
             Stmt::Return(Expr::Binary(Op::Mod, lhs, rhs))
             if **lhs == Expr::Variable(0) && **rhs == Expr::Variable(1)));
     }
@@ -2563,7 +2578,7 @@ mod tests {
         let p = &m.functions[0];
         assert_eq!(p.parameters, ["n"]);
         assert_eq!(p.locals, ["result"]);
-        assert!(matches!(p.body[1], Stmt::While { .. }));
+        assert!(matches!(p.body[1].kind, Stmt::While { .. }));
     }
 
     #[test]
@@ -2576,8 +2591,8 @@ mod tests {
         let p=&m.functions[0];
         assert_eq!(p.arrays,vec![ArrayLocal{name:"arr".into(),length:4}]);
         assert_eq!(p.locals,vec!["other"]);
-        assert!(matches!(&p.body[0],Stmt::AssignArray{array:0,..}));
-        assert!(matches!(&p.body[1],Stmt::AssignArray{
+        assert!(matches!(&p.body[0].kind,Stmt::AssignArray{array:0,..}));
+        assert!(matches!(&p.body[1].kind,Stmt::AssignArray{
             value:Expr::Binary(Op::Add,_,_),..}));
         let e=lower_module("MODULE A; PROCEDURE T*(x: INTEGER): INTEGER;
             VAR a: ARRAY 0 OF INTEGER;
@@ -2587,7 +2602,7 @@ mod tests {
             VAR a: ARRAY 2, 3 OF INTEGER;
             BEGIN a[1,2]:=x; RETURN a[1,2] END T; END A.").unwrap();
         assert_eq!(multi.functions[0].arrays[0].length,6);
-        assert!(matches!(multi.functions[0].body[0],Stmt::AssignMultiArray{..}));
+        assert!(matches!(multi.functions[0].body[0].kind,Stmt::AssignMultiArray{..}));
     }
 
     #[test]
@@ -2618,13 +2633,13 @@ mod tests {
         assert_eq!(module.functions[0].globals, ["counter", "private"]);
         let add=&module.functions[0];
         // One value parameter, no locals: global counter is index 1.
-        assert!(matches!(&add.body[0], Stmt::Assign{variable:1,..}));
+        assert!(matches!(&add.body[0].kind, Stmt::Assign{variable:1,..}));
         let shadow=&module.functions[1];
         // One param, one local: local counter is index 1, module
         // counter is index 2 and must NOT be used by this procedure.
-        assert!(matches!(&shadow.body[0],Stmt::Assign{variable:1,..}));
+        assert!(matches!(&shadow.body[0].kind,Stmt::Assign{variable:1,..}));
         let private=&module.functions[2];
-        assert!(matches!(&private.body[0],Stmt::Assign{variable:2,..}));
+        assert!(matches!(&private.body[0].kind,Stmt::Assign{variable:2,..}));
     }
 
     #[test]
@@ -2656,11 +2671,11 @@ mod tests {
         assert!(module.globals.is_empty());
         let update=&module.functions[0];
         assert!(update.arrays.is_empty());
-        assert!(matches!(&update.body[0],Stmt::AssignArray{array:0,..}));
-        assert!(matches!(&update.body[1],Stmt::AssignArray{array:1,..}));
+        assert!(matches!(&update.body[0].kind,Stmt::AssignArray{array:0,..}));
+        assert!(matches!(&update.body[1].kind,Stmt::AssignArray{array:1,..}));
         let shadow=&module.functions[1];
         assert_eq!(shadow.arrays.len(),1);
-        assert!(matches!(&shadow.body[0],Stmt::AssignArray{array:0,..}));
+        assert!(matches!(&shadow.body[0].kind,Stmt::AssignArray{array:0,..}));
         assert_eq!(shadow.global_arrays.len(),2);
     }
 
@@ -2691,7 +2706,7 @@ mod tests {
     fn runtime_div_supported_but_unsupported_types_fail_closed() {
         let m = lower_module("MODULE M; PROCEDURE P*(x: INTEGER): INTEGER; \
             BEGIN RETURN x DIV 3 END P; END M.").unwrap();
-        assert!(matches!(&m.functions[0].body[0],
+        assert!(matches!(&m.functions[0].body[0].kind,
             Stmt::Return(Expr::Binary(Op::Div,_,rhs))
             if **rhs==Expr::Integer(3)));
         let e = lower_module("MODULE M; PROCEDURE P*(x: INTEGER): INTEGER; \

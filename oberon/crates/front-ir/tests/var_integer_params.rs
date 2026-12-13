@@ -27,15 +27,15 @@ fn var_integer_formals_are_exclusively_addressable_scalar_arguments() {
     let bump=&module.functions[0];
     assert_eq!(bump.parameters,["x","amount"]);
     assert_eq!(bump.parameter_by_ref,[true,false]);
-    assert!(matches!(bump.body[0],Stmt::Assign {variable:0,..}));
+    assert!(matches!(bump.body[0].kind,Stmt::Assign {variable:0,..}));
     let forward=&module.functions[1];
     assert_eq!(forward.parameter_by_ref,[true]);
-    assert!(matches!(&forward.body[0],Stmt::Return(Expr::Call {name,args,..})
+    assert!(matches!(&forward.body[0].kind,Stmt::Return(Expr::Call {name,args,..})
         if name=="Bump" && matches!(args.as_slice(),[Expr::AddressOfScalar(0),Expr::Integer(2)])));
     let same=&module.functions[4];
     assert_eq!(same.parameter_by_ref,[true,true]);
     let alias=&module.functions[5];
-    assert!(matches!(&alias.body[1],Stmt::Return(Expr::Binary(..))));
+    assert!(matches!(&alias.body[1].kind,Stmt::Return(Expr::Binary(..))));
 }
 
 #[test]

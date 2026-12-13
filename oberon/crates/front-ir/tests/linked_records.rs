@@ -39,13 +39,13 @@ fn recursive_pointer_record_is_finite_and_has_natural_offsets() {
     assert_eq!(module.pointer_globals[0].fields[1].target_record.as_deref(),Some("Linked.Cell"));
     let run=&module.functions[0];
     assert_eq!(run.pointer_locals.len(),2);
-    assert!(matches!(run.body[2],Stmt::NewPointerLink {
+    assert!(matches!(run.body[2].kind,Stmt::NewPointerLink {
         pointer:0,ref hops,byte_offset:8,bytes:16
     } if hops.is_empty()));
-    assert!(matches!(run.body[3],Stmt::AssignPointerChainField {
+    assert!(matches!(run.body[3].kind,Stmt::AssignPointerChainField {
         pointer:0,ref hops,byte_offset:0,bits:32,..
     } if hops==&[8]));
-    assert!(matches!(&run.body[4],Stmt::AssignPointerValue {
+    assert!(matches!(&run.body[4].kind,Stmt::AssignPointerValue {
         pointer:1,value:Expr::PointerValue {
             pointer:0,hops,byte_offset:Some(8),
         }
@@ -72,10 +72,10 @@ END List.
 "#;
     let m=lower_module(source).unwrap();
     let b=&m.functions[0].body;
-    assert!(b.iter().any(|stmt|matches!(stmt,Stmt::AssignPointerChainField {
+    assert!(b.iter().any(|stmt|matches!(&stmt.kind,Stmt::AssignPointerChainField {
         bits:64,..
     })));
-    assert!(b.iter().any(|stmt|matches!(stmt,Stmt::If {
+    assert!(b.iter().any(|stmt|matches!(&stmt.kind,Stmt::If {
         condition:Expr::PointerNullTest {equal:false,..},..
     })));
 }

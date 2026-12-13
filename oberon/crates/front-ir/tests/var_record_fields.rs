@@ -46,7 +46,7 @@ fn record_field_var_lowers_to_checked_existing_native_storage_addresses() {
     let run=&module.functions[2];
     assert_eq!(run.arrays.len(),3);
     assert_eq!(run.global_arrays.len(),1);
-    let Stmt::Return(result)=run.body.last().unwrap() else {
+    let Stmt::Return(result)=&run.body.last().unwrap().kind else {
         panic!("missing return");
     };
     let mut actuals=Vec::new();
@@ -65,7 +65,7 @@ fn record_field_var_lowers_to_checked_existing_native_storage_addresses() {
             array:3,index:Box::new(Expr::Integer(0)),
         },
     ]);
-    assert!(matches!(&module.functions[1].body[0],
+    assert!(matches!(&module.functions[1].body[0].kind,
         Stmt::Return(Expr::Call{name,args,..}) if name=="Bump"
             && matches!(args[0],Expr::AddressOfScalar(0))));
 }
@@ -89,7 +89,7 @@ fn imported_var_integer_accepts_checked_record_field_and_byte_layout() {
     let (module,_,_,_)=lower_module_with_record_objects_and_interfaces(
         source,&[interface]).unwrap();
     let Stmt::Return(Expr::Binary(_,left,_))=
-        module.functions[0].body.last().unwrap() else {
+        &module.functions[0].body.last().unwrap().kind else {
         panic!("missing expression");
     };
     assert!(matches!(left.as_ref(),

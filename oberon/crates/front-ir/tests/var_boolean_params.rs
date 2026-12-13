@@ -34,11 +34,11 @@ fn checked_var_boolean_formals_are_addressed_without_losing_boolean_types() {
     assert_eq!(flip.parameter_by_ref,[true]);
     assert_eq!(flip.boolean_variables,[0,1]); // formal and private global
     assert!(flip.returns_boolean);
-    assert!(matches!(&flip.body[0],Stmt::Assign {variable:0,value:Expr::Not(_)}));
+    assert!(matches!(&flip.body[0].kind,Stmt::Assign {variable:0,value:Expr::Not(_)}));
 
     let forward=&module.functions[1];
     assert_eq!(forward.parameter_by_ref,[true]);
-    assert!(matches!(&forward.body[0],Stmt::Return(Expr::Call{
+    assert!(matches!(&forward.body[0].kind,Stmt::Return(Expr::Call{
         name,args,boolean_arguments,returns_boolean:true,
     }) if name=="Flip" && boolean_arguments==&[true]
         && args==&[Expr::AddressOfScalar(0)]));
@@ -49,15 +49,15 @@ fn checked_var_boolean_formals_are_addressed_without_losing_boolean_types() {
 
     let probe=&module.functions[3];
     assert_eq!(probe.boolean_variables,[1,2]); // local and global
-    assert!(matches!(&probe.body[2],Stmt::If {condition:Expr::Call {
+    assert!(matches!(&probe.body[2].kind,Stmt::If {condition:Expr::Call {
         args,boolean_arguments,..
     },then_body,else_body}
         if args==&[Expr::AddressOfScalar(1)] &&
            boolean_arguments==&[true] &&
-           matches!(then_body.first(),Some(Stmt::If{
+           matches!(then_body.first().map(|s| &s.kind),Some(Stmt::If{
                condition:Expr::Call{args,..},..
            }) if args==&[Expr::AddressOfScalar(2)]) &&
-           matches!(else_body.first(),Some(Stmt::If{
+           matches!(else_body.first().map(|s| &s.kind),Some(Stmt::If{
                condition:Expr::Call{args,..},..
            }) if args==&[Expr::AddressOfScalar(2),Expr::AddressOfScalar(2)])));
 }
@@ -89,7 +89,7 @@ END Consumer.
     assert_eq!(imported.parameter_by_ref,[true]);
     assert_eq!(imported.boolean_parameters,[true]);
     assert!(imported.returns_boolean);
-    assert!(matches!(&module.functions[0].body[1],Stmt::If{
+    assert!(matches!(&module.functions[0].body[1].kind,Stmt::If{
         condition:Expr::ImportedCall{args,boolean_arguments,..},..
     } if args==&[Expr::AddressOfScalar(1)] && boolean_arguments==&[true]));
 }

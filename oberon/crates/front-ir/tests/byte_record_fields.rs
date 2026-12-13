@@ -30,16 +30,16 @@ fn source_checked_mixed_byte_and_integer_has_padded_offsets_and_word_storage() {
     let f=&module.functions[0];
     assert_eq!(f.arrays[0].length,3);
     assert_eq!(objects.len(),2);
-    assert!(matches!(&f.body[0],
+    assert!(matches!(&f.body[0].kind,
         Stmt::AssignRecordField {array:0,byte_offset:0,bits:8,..}));
-    assert!(matches!(&f.body[1],
+    assert!(matches!(&f.body[1].kind,
         Stmt::AssignRecordField {array:0,byte_offset:4,bits:32,..}));
-    assert!(matches!(&f.body[2],
+    assert!(matches!(&f.body[2].kind,
         Stmt::AssignRecordField {array:0,byte_offset:8,bits:8,..}));
-    assert!(matches!(&f.body[3],
+    assert!(matches!(&f.body[3].kind,
         Stmt::AssignRecordField {array:1,byte_offset:0,bits:8,
             value:Expr::RecordField {array:0,byte_offset:0,bits:8}}));
-    assert!(matches!(&f.body[4],
+    assert!(matches!(&f.body[4].kind,
         Stmt::AssignRecordField {array:1,byte_offset:4,bits:32,
             value:Expr::RecordField {array:0,byte_offset:4,bits:32}}));
     assert_eq!(lower_module(SOURCE).unwrap(),module);
@@ -58,7 +58,7 @@ fn byte_only_objects_and_mixed_copy_project_exact_bytes() {
     assert_eq!(module.global_arrays[0].length,1);
     assert_eq!(module.functions[0].arrays[0].length,1);
     assert_eq!(objects.len(),2);
-    assert!(matches!(module.functions[0].body[0],
+    assert!(matches!(module.functions[0].body[0].kind,
         Stmt::AssignRecordField {array:0,byte_offset:0,bits:8,..}));
 
     let copy=lower_module("MODULE Copy;
@@ -67,7 +67,7 @@ fn byte_only_objects_and_mixed_copy_project_exact_bytes() {
         PROCEDURE F*(n: INTEGER): INTEGER;
         BEGIN x.b:=n; x.n:=n+1; y:=x; RETURN y.b+y.n END F;
         END Copy.").unwrap();
-    assert!(matches!(copy.functions[0].body[2],
+    assert!(matches!(copy.functions[0].body[2].kind,
         Stmt::CopyRecordBytes {
             dst_array:1,dst_byte_offset:0,src_array:0,
             src_byte_offset:0,byte_length:8,reverse:false,
@@ -94,9 +94,9 @@ fn nested_byte_fields_preserve_padding_and_absolute_offsets() {
         [0,4,12]);
     assert_eq!(module.global_arrays[0].length,4);
     let f=&module.functions[0];
-    assert!(matches!(&f.body[0],
+    assert!(matches!(&f.body[0].kind,
         Stmt::AssignRecordField {array:0,byte_offset:4,bits:8,..}));
-    assert!(matches!(&f.body[1],
+    assert!(matches!(&f.body[1].kind,
         Stmt::AssignRecordField {array:0,byte_offset:8,bits:32,..}));
 }
 
@@ -121,7 +121,7 @@ fn precise_byte_object_sizes_round_up_handles_without_forging_layout() {
     assert_eq!(module.global_arrays[0].length,1);
     assert_eq!(module.functions[0].arrays[0].length,2);
     assert_eq!(objects.len(),2);
-    assert!(matches!(&module.functions[0].body[1],
+    assert!(matches!(&module.functions[0].body[1].kind,
         Stmt::AssignRecordField {array:0,byte_offset:4,bits:8,..}));
 }
 
@@ -149,19 +149,19 @@ fn byte_subrecord_copies_carry_complete_regions_including_padding() {
     assert_eq!(pair.fields.iter().map(|f|f.offset_bytes).collect::<Vec<_>>(),
         [0,3,8]);
     let instructions=&mod_.functions[0].body;
-    assert!(matches!(instructions[3],Stmt::CopyRecordBytes {
+    assert!(matches!(instructions[3].kind,Stmt::CopyRecordBytes {
         dst_array:0,dst_byte_offset:0,src_array:1,
         src_byte_offset:0,byte_length:3,reverse:false,
     }));
-    assert!(matches!(instructions[4],Stmt::CopyRecordBytes {
+    assert!(matches!(instructions[4].kind,Stmt::CopyRecordBytes {
         dst_array:0,dst_byte_offset:3,src_array:0,
         src_byte_offset:0,byte_length:3,reverse:false,
     }));
-    assert!(matches!(instructions[5],Stmt::CopyRecordBytes {
+    assert!(matches!(instructions[5].kind,Stmt::CopyRecordBytes {
         dst_array:0,dst_byte_offset:0,src_array:0,
         src_byte_offset:3,byte_length:3,reverse:false,
     }));
-    assert!(matches!(instructions[7],Stmt::CopyRecordBytes {
+    assert!(matches!(instructions[7].kind,Stmt::CopyRecordBytes {
         dst_array:2,dst_byte_offset:0,src_array:0,
         src_byte_offset:0,byte_length:12,reverse:false,
     }));
@@ -182,7 +182,7 @@ fn derived_to_base_byte_prefix_copies_only_base_extent() {
     let (module,_,layouts,_)=lower_module_with_record_objects(source).unwrap();
     assert_eq!(layouts.iter().find(|r|r.declaration=="Prefix.Base").unwrap().size_bytes,1);
     assert_eq!(layouts.iter().find(|r|r.declaration=="Prefix.Derived").unwrap().size_bytes,8);
-    assert!(matches!(module.functions[0].body[2],Stmt::CopyRecordBytes {
+    assert!(matches!(module.functions[0].body[2].kind,Stmt::CopyRecordBytes {
         dst_array:0,dst_byte_offset:0,src_array:1,
         src_byte_offset:0,byte_length:1,reverse:false,
     }));
