@@ -91,6 +91,8 @@ use sema::const_eval::{self, Const as CheckedConst};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Module {
     pub name: String,
+    /// Original input line starts collected during the existing lexing pass.
+    pub source_lines: syntax::lexer::SourceLines,
     /// Module-level INTEGER objects, in source order.
     pub globals: Vec<Global>,
     pub global_arrays: Vec<ArrayGlobal>,
@@ -1512,7 +1514,7 @@ pub fn lower_module_with_record_objects(source: &str)
 pub fn lower_module_with_record_objects_and_interfaces(
     source:&str,interfaces:&[Interface],
 )->Result<CheckedRecordProjection,String> {
-    let (checked, diagnostics) = sema::check_module_recovering(source,interfaces);
+    let (checked, diagnostics, source_lines) = sema::check_module_recovering_with_lines(source,interfaces);
     if let Some(d) = diagnostics.iter().find(|d| d.is_error()) {
         return Err(format!("Oberon semantic or syntax error: {d:?}"));
     }
@@ -1909,7 +1911,7 @@ pub fn lower_module_with_record_objects_and_interfaces(
         return Err("module has no supported procedures, globals or initialization".into());
     }
     Ok((
-        Module { name: module.name, globals, global_arrays, pointer_globals,
+        Module { name: module.name, source_lines, globals, global_arrays, pointer_globals,
             functions, imported_procedures, initializer },
         exported_procedures,
         checked_layouts,
