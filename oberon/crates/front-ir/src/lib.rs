@@ -990,12 +990,47 @@ fn checked_array_length(
     }
 }
 
+/// The checked scalar type and passing mode are a single source-of-truth
+/// for local/imported calls. Legacy consumer vectors are projections only.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum ScalarType { Integer, Boolean }
+impl ScalarType {
+    fn from_name(name:&str)->Option<Self> {
+        match name {"INTEGER"=>Some(Self::Integer),"BOOLEAN"=>Some(Self::Boolean),_=>None}
+    }
+    fn is_boolean(self)->bool {self==Self::Boolean}
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum PassingMode { Value, Var }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct ScalarFormal {
+    ty:ScalarType,
+    mode:PassingMode,
+}
+impl ScalarFormal {
+    fn from_interface(text:&str)->Option<Self> {
+        let (mode,ty)=if let Some(ty)=text.strip_prefix("VAR ") {
+            (PassingMode::Var,ty)
+        } else {(PassingMode::Value,text)};
+        Some(Self {ty:ScalarType::from_name(ty)?,mode})
+    }
+    fn by_ref(self)->bool {self.mode==PassingMode::Var}
+    fn boolean(self)->bool {self.ty.is_boolean()}
+}
 #[derive(Clone,Debug)]
 struct CallSignature {
-    parameter_by_ref:Vec<bool>,
-    boolean_parameters:Vec<bool>,
-    returns_boolean:bool,
+    formals:Vec<ScalarFormal>,
+    result:ScalarType,
     module:Option<String>,
+}
+impl CallSignature {
+    fn parameter_by_ref(&self)->Vec<bool> {
+        self.formals.iter().map(|formal|formal.by_ref()).collect()
+    }
+    fn boolean_parameters(&self)->Vec<bool> {
+        self.formals.iter().map(|formal|formal.boolean()).collect()
+    }
+    fn returns_boolean(&self)->bool {self.result.is_boolean()}
 }
 
 /// Construct only addresses proven assignable by the Oberon checker and
@@ -1089,12 +1124,12 @@ fn lower_call(d:&syntax::ast::Designator,
         syntax::ast::Selector::Args(args)=>args.as_deref().unwrap_or(&[]),
         _=>return Err("expected direct function call".into()),
     };
-    if raw_args.len()!=expected.parameter_by_ref.len() {
+    if raw_args.len()!=expected.formals.len() {
         return Err(format!("{symbol}: call argument count mismatch"));
     }
     let mut args=Vec::with_capacity(raw_args.len());
-    for (arg,&by_ref) in raw_args.iter().zip(&expected.parameter_by_ref) {
-        if by_ref {
+    for (arg,formal) in raw_args.iter().zip(&expected.formals) {
+        if formal.mode==PassingMode::Var {
             args.push(lower_var_scalar_actual(
                 arg,names,arrays,records,pointers,functions,constants)?);
         } else {
@@ -1104,14 +1139,14 @@ fn lower_call(d:&syntax::ast::Designator,
     if let Some(module)=&expected.module {
         Ok(Expr::ImportedCall {
             module:module.clone(),name:d.base[1].clone(),args,
-            boolean_arguments:expected.boolean_parameters.clone(),
-            returns_boolean:expected.returns_boolean,
+            boolean_arguments:expected.boolean_parameters(),
+            returns_boolean:expected.returns_boolean(),
         })
     } else {
         Ok(Expr::Call {
             name:symbol,args,
-            boolean_arguments:expected.boolean_parameters.clone(),
-            returns_boolean:expected.returns_boolean,
+            boolean_arguments:expected.boolean_parameters(),
+            returns_boolean:expected.returns_boolean(),
         })
     }
 }
