@@ -23,6 +23,7 @@ jobs:
       group: deepseek-review-${{ github.event.pull_request.number }}
       cancel-in-progress: true
     runs-on: ubuntu-24.04
+    environment: deepseek
     timeout-minutes: 45
     steps:
       # pull_request_target supplies the trusted workflow commit, not the PR head.
