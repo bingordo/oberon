@@ -958,8 +958,8 @@ fn checked_constants(
     Ok(constants)
 }
 
-/// A single verified source dimension maps to one explicit runtime bounds
-/// check. The total is limited by the existing local frame/native array cap.
+/// Each verified dimension retains its own runtime bounds check.
+/// The product must fit the checked frontend's u32 storage extent.
 fn checked_array_dimensions(
     dims:&[OberonExpr],constants:&CheckedConstants,
 )->Result<(Vec<u32>,u32),String> {
@@ -972,9 +972,6 @@ fn checked_array_dimensions(
         let length=checked_array_length(dim,constants)?;
         total=total.checked_mul(length)
             .ok_or("native fixed INTEGER array extent overflow")?;
-        if total>1024 {
-            return Err("native fixed INTEGER array exceeds 1024 elements".into());
-        }
         lengths.push(length);
     }
     Ok((lengths,total))
@@ -984,8 +981,9 @@ fn checked_array_length(
     dim:&OberonExpr,constants:&CheckedConstants,
 )->Result<u32,String> {
     match const_eval::eval_with(dim,&|expr|lookup_constant(expr,constants)) {
-        Ok(CheckedConst::Int(n)) if (1..=1024).contains(&n) => Ok(n as u32),
-        Ok(_) => Err("native INTEGER array extent must be a constant in 1..=1024".into()),
+        Ok(CheckedConst::Int(n)) => u32::try_from(n).ok().filter(|length| *length != 0)
+            .ok_or_else(|| "native INTEGER array extent must be a positive u32 constant".into()),
+        Ok(_) => Err("native INTEGER array extent must be a positive u32 constant".into()),
         Err(err) => Err(format!("native INTEGER array extent: {err}")),
     }
 }
@@ -2737,11 +2735,16 @@ mod tests {
     }
 
     #[test]
-    fn data_only_array_module_is_accepted_but_unsupported_extents_are_rejected() {
+    fn data_only_array_module_accepts_checked_large_extents_and_rejects_overflow() {
         let module=lower_module("MODULE Data; VAR values*: ARRAY 8 OF INTEGER; END Data.").unwrap();
         assert!(module.functions.is_empty());
         assert_eq!(module.global_arrays[0].length,8);
-        for dim in ["0", "1025", "1024,2"] {
+        for (dim, expected) in [("1025", 1025), ("1024,2", 2048)] {
+            let src=format!("MODULE Data; VAR values: ARRAY {dim} OF INTEGER; END Data.");
+            let module=lower_module(&src).unwrap();
+            assert_eq!(module.global_arrays[0].length, expected);
+        }
+        for dim in ["0", "65536,65536"] {
             let src=format!("MODULE Data; VAR values: ARRAY {dim} OF INTEGER; END Data.");
             assert!(lower_module(&src).is_err());
         }
