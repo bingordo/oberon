@@ -45,9 +45,10 @@ fn checked_three_dimensional_indexing_carries_all_source_bounds() {
 
 #[test]
 fn unsupported_array_dimensions_and_types_fail_closed() {
-    assert!(lower_module("MODULE TooMany;
+    let large = lower_module("MODULE Large;
         VAR a: ARRAY 1024,2 OF INTEGER;
-        END TooMany.").is_err());
+        END Large.").expect("checked larger fixed array");
+    assert_eq!(large.global_arrays[0].length, 2048);
     assert!(lower_module("MODULE WrongRank;
         VAR a: ARRAY 2,3 OF INTEGER;
         PROCEDURE Work*(n: INTEGER): INTEGER;
