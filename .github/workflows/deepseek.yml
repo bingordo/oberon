@@ -1,8 +1,8 @@
 name: DeepSeek code review
 on:
-  pull_request_target:
-    types: [opened, reopened, synchronize, ready_for_review, labeled, unlabeled]
-    branches: [main]
+  workflow_run:
+    workflows: [DeepSeek review trigger]
+    types: [completed]
 
 permissions:
   contents: read
@@ -13,19 +13,17 @@ permissions:
 jobs:
   review:
     if: >-
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      github.event.pull_request.base.ref == github.event.repository.default_branch &&
-      !github.event.pull_request.draft &&
-      ((github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
-       github.event.label.name == 'deepseek-override' ||
-       (github.event.action == 'labeled' && github.event.label.name == 'deepseek-retry'))
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
     concurrency:
-      group: deepseek-review-${{ github.event.pull_request.number }}
+      group: deepseek-review-${{ github.event.workflow_run.head_sha }}
       cancel-in-progress: true
     runs-on: ubuntu-24.04
+    environment: deepseek
     timeout-minutes: 45
     steps:
-      # pull_request_target supplies the trusted workflow commit, not the PR head.
+      # workflow_run supplies the trusted default-branch workflow commit.
       # Fetch only the script from that immutable commit; never check out PR code.
       - name: Load trusted reviewer
         env:
