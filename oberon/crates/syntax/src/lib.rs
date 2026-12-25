@@ -102,6 +102,20 @@ pub fn parse_module_dialect<'input>(
     }
 }
 
+/// Strictly parse a module while retaining the lexer's source-line index, so
+/// a caller can check this same AST later instead of lexing the source again.
+pub fn parse_module_with_lines<'input>(
+    input: &'input str,
+) -> Result<(Module, lexer::SourceLines), ParseErr<'input>> {
+    let mut lexer = Lexer::new(input).tracking_source_lines();
+    let mut errors = Vec::new();
+    let module = oberon::CompilationUnitParser::new().parse(&mut errors, &mut lexer)?;
+    match errors.into_iter().next() {
+        Some(first) => Err(first.error),
+        None => Ok((module, lexer.into_source_lines())),
+    }
+}
+
 /// Parse a module, recovering at statement level (DESIGN 5 D7). The module
 /// includes the statements that parsed and all syntax errors the parser recovered
 /// from. A recovered statement becomes empty, and each error records the input

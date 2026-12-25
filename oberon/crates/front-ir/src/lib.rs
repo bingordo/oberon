@@ -47,6 +47,82 @@ pub fn checked_scalar_interface_with_imports(
         return Err(format!("Oberon interface semantic or syntax error: {diagnostic:?}"));
     }
     let module=checked.ok_or("missing checked Oberon module")?;
+    scalar_interface_from_checked(&module)
+}
+
+/// A module parsed once while its AST and source-line index are retained, so
+/// dependency discovery, semantic checking and lowering can share the parse
+/// instead of each lexing the same source again. The AST stays private:
+/// consumers use [`ParsedOberonModule::dependencies`] and
+/// [`ParsedOberonModule::check`].
+#[derive(Clone,Debug)]
+pub struct ParsedOberonModule {
+    module:syntax::ast::Module,
+    source_lines:syntax::lexer::SourceLines,
+}
+
+/// A module whose retained AST passed semantic checking against the given
+/// imports. It can be projected to a scalar interface or lowered exactly
+/// once; neither operation re-parses or re-checks the source.
+#[derive(Clone,Debug)]
+pub struct CheckedOberonModule {
+    module:syntax::ast::Module,
+    source_lines:syntax::lexer::SourceLines,
+}
+
+/// Strictly parse `source` once, keeping the AST for a later
+/// [`ParsedOberonModule::check`] against resolved import interfaces.
+pub fn parse_oberon_module(source:&str)->Result<ParsedOberonModule,String> {
+    let (module,source_lines)=syntax::parse_module_with_lines(source)
+        .map_err(|error|format!("Oberon parse error: {error:?}"))?;
+    Ok(ParsedOberonModule { module,source_lines })
+}
+
+impl ParsedOberonModule {
+    /// Declared module name, imports and initializer presence, read from the
+    /// retained AST without another parse.
+    pub fn dependencies(&self)->ModuleDependencies {
+        ModuleDependencies {
+            module:self.module.name.clone(),
+            imports:self.module.imports.iter().map(|import|import.module.clone()).collect(),
+            has_initializer:!self.module.body.is_empty(),
+        }
+    }
+
+    /// Semantically check the retained AST once against checked import
+    /// interfaces, preserving the source-line index collected during the
+    /// parse. No source text is consulted again.
+    pub fn check(self,interfaces:&[Interface])->Result<CheckedOberonModule,String> {
+        let (checked,diagnostics)=sema::check_parsed_module(
+            Some(self.module),Vec::new(),interfaces);
+        if let Some(diagnostic)=diagnostics.iter().find(|d|d.is_error()) {
+            return Err(format!("Oberon semantic or syntax error: {diagnostic:?}"));
+        }
+        let module=checked.ok_or("Oberon parser did not produce a module")?;
+        Ok(CheckedOberonModule { module,source_lines:self.source_lines })
+    }
+}
+
+impl CheckedOberonModule {
+    /// The scalar `.sym` interface of this already-checked module, using
+    /// the same admission restrictions as
+    /// [`checked_scalar_interface_with_imports`] but no second check.
+    pub fn scalar_interface(&self)->Result<Interface,String> {
+        scalar_interface_from_checked(&self.module)
+    }
+
+    /// Lower this already-checked module against the same import interfaces
+    /// used for the check, without re-parsing or re-checking the source.
+    pub fn lower_with_record_objects_and_interfaces(
+        self,interfaces:&[Interface],
+    )->Result<CheckedRecordProjection,String> {
+        lower_checked_module(self.module,self.source_lines,interfaces)
+    }
+}
+
+fn scalar_interface_from_checked(
+    module:&syntax::ast::Module,
+)->Result<Interface,String> {
     if module.decls.types.iter().any(|x|x.export) ||
        module.decls.vars.iter().any(|x|x.names.iter().any(|(_,export)|*export)) ||
        module.decls.consts.iter().any(|x|x.export) {
@@ -78,7 +154,7 @@ pub fn checked_scalar_interface_with_imports(
         });
     }
     Ok(Interface {
-        module:module.name,
+        module:module.name.clone(),
         imports:module.imports.iter().map(|import|import.module.clone()).collect(),
         items,
     })
@@ -1602,6 +1678,15 @@ pub fn lower_module_with_record_objects_and_interfaces(
         return Err(format!("Oberon semantic or syntax error: {d:?}"));
     }
     let module = checked.ok_or("Oberon parser did not produce a module")?;
+    lower_checked_module(module,source_lines,interfaces)
+}
+
+/// Project an already-checked AST without re-parsing or re-checking source.
+fn lower_checked_module(
+    module:syntax::ast::Module,
+    source_lines:syntax::lexer::SourceLines,
+    interfaces:&[Interface],
+)->Result<CheckedRecordProjection,String> {
     let exported_procedures = module.decls.procs.iter()
         .filter(|proc| proc.export)
         .map(|proc| proc.name.clone())
