@@ -1,0 +1,19 @@
+name: DeepSeek review trigger
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, labeled, unlabeled]
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  trigger:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft &&
+      ((github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
+       github.event.label.name == 'deepseek-override' ||
+       (github.event.action == 'labeled' && github.event.label.name == 'deepseek-retry'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo 'Request trusted review'

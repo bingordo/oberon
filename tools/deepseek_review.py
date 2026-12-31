@@ -212,7 +212,33 @@ atexit.register(cache_summary)
 
 with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as stream:
     event = json.load(stream)
-pr = event["pull_request"]
+repo = os.environ["GITHUB_REPOSITORY"]
+gh_token = os.environ["GH_TOKEN"]
+run = event["workflow_run"]
+if (
+    repo != "bingordo/oberon"
+    or event["repository"]["full_name"] != repo
+    or run["event"] != "pull_request"
+    or run["conclusion"] != "success"
+    or run["head_repository"]["full_name"] != repo
+    or run["path"].split("@", 1)[0] != ".github/workflows/deepseek-trigger.yml"
+    or not re.fullmatch(r"[0-9a-f]{40}", run["head_sha"])
+):
+    raise SystemExit("Unexpected review trigger identity")
+# Resolve only GitHub-owned run metadata, never artifacts or candidate code.
+associated = run.get("pull_requests", [])
+if len(associated) != 1:
+    raise SystemExit("Review trigger must identify exactly one PR")
+number = associated[0]["number"]
+if type(number) is not int or number < 1:
+    raise SystemExit("Invalid trigger PR number")
+pr = json.loads(request(
+    "GitHub: resolve trigger PR",
+    f"https://api.github.com/repos/{repo}/pulls/{number}",
+    gh_token,
+))
+if pr["head"]["sha"] != run["head_sha"]:
+    raise SystemExit("Review trigger head is obsolete")
 repo = os.environ["GITHUB_REPOSITORY"]
 head = pr["head"]["sha"]
 base = pr["base"]["sha"]
@@ -224,6 +250,7 @@ if (
     or target_branch not in ("main",)
     or pr["head"]["repo"]["full_name"] != repo
     or pr["base"]["ref"] != target_branch
+    or pr["state"] != "open"
     or pr["draft"]
     or not re.fullmatch(r"[0-9a-f]{40}", head)
     or not re.fullmatch(r"[0-9a-f]{40}", base)
@@ -496,6 +523,8 @@ receipt = "Verified review v2 " + review_key
 
 
 def reusable_review():
+    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_run":
+        return False
     if os.environ.get("GITHUB_RUN_ATTEMPT") != "1":
         return False
     try:
