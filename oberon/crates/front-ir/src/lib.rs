@@ -249,6 +249,9 @@ pub struct PointerField {
     pub bits: u8,
     /// Required for chained typed dereferences, never inferred from bits.
     pub target_record: Option<String>,
+    /// A checked BOOLEAN leaf has no pointer-field ABI yet; consumers must
+    /// reject it rather than reading its native Boolean byte as an INTEGER.
+    pub boolean: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PointerObject {
@@ -324,6 +327,10 @@ pub enum Expr {
     /// existing declared local/global storage root, with width 8 or 32.
     /// No free pointer, by-value record ABI or arbitrary byte access.
     RecordField { array: usize, byte_offset: u32, bits: u8 },
+    /// Source-checked BOOLEAN leaf in private record storage. Its exact
+    /// byte offset comes from checked record layout and its value is a
+    /// native BOOLEAN, never an unchecked INTEGER reinterpretation.
+    BooleanRecordField { array: usize, byte_offset: u32 },
     /// Checked dereference of a private pointer to a source-checked record.
     PointerField { pointer: usize, byte_offset: u32, bits: u8 },
     PointerChainField {pointer:usize,hops:Vec<u32>,byte_offset:u32,bits:u8},
@@ -388,6 +395,8 @@ pub enum Stmt {
     AssignMultiArray { array: usize, indices: Vec<LocatedExpr>, dims: Vec<u32>, value: LocatedExpr },
     /// Ordered byte-exact private record leaf write; widths 8/32 only.
     AssignRecordField { array: usize, byte_offset: u32, bits: u8, value: LocatedExpr },
+    /// Ordered checked BOOLEAN private record leaf write.
+    AssignBooleanRecordField { array: usize, byte_offset: u32, value: LocatedExpr },
     AssignPointerField {pointer:usize,byte_offset:u32,bits:u8,value:LocatedExpr},
     NewPointer {pointer:usize,bytes:u32},
     AssignPointer {pointer:usize,source:Option<usize>},
@@ -434,7 +443,7 @@ fn record_fields(ty: &TypeExpr, types: &HashMap<String, Vec<String>>,
             for field in fields {
                 let scalar=matches!(&field.ty,
                     TypeExpr::Named(q,_) if q.as_slice()==["INTEGER"] ||
-                        q.as_slice()==["BYTE"] ||
+                        q.as_slice()==["BYTE"] || q.as_slice()==["BOOLEAN"] ||
                         (q.len()==1 && pointers.contains_key(&q[0])))
                     || matches!(&field.ty,TypeExpr::Pointer(_,_));
                 let nested=if scalar {None} else {
@@ -499,6 +508,9 @@ pub struct CheckedRecordField {
 pub enum CheckedRecordFieldType {
     Integer,
     Byte,
+    /// A source BOOLEAN stored in one byte, matching the native TypeId
+    /// Boolean storage width while remaining private object metadata.
+    Boolean,
     Record(String),
     /// A full-width pointer to a nominal record; the pointee is not embedded
     /// and may be declared later (including self-referential record cycles).
@@ -567,6 +579,8 @@ fn checked_record_layout(
                             CheckedRecordFieldType::Integer,
                         (TypeExpr::Named(q, _), None) if q.as_slice() == ["BYTE"] =>
                             CheckedRecordFieldType::Byte,
+                        (TypeExpr::Named(q, _), None) if q.as_slice() == ["BOOLEAN"] =>
+                            CheckedRecordFieldType::Boolean,
                         (_, Some(id)) => CheckedRecordFieldType::Record(id),
                         (TypeExpr::Named(q,_),None) if q.len()==1 &&
                             pointers.contains_key(&q[0]) =>
@@ -580,6 +594,7 @@ fn checked_record_layout(
                     let (bytes,align) = match &kind {
                         CheckedRecordFieldType::Integer => (4,4),
                         CheckedRecordFieldType::Byte => (1,1),
+                        CheckedRecordFieldType::Boolean => (1,1),
                         CheckedRecordFieldType::Pointer(_) => (8,8),
                         CheckedRecordFieldType::Record(id) => {
                             let nested=layouts.iter().find(|r|&r.declaration==id)
@@ -634,6 +649,9 @@ struct RecordRegion {
 struct RecordShape {
     fields: Vec<String>,
     bytes: Vec<(u32,u8)>,
+    /// Parallel to `fields`; a checked BOOLEAN leaf is one byte but its
+    /// native value has BOOLEAN semantics, not INTEGER.
+    booleans: Vec<bool>,
     /// Every named nested record and the root; record leaves are excluded.
     regions: Vec<RecordRegion>,
     has_byte: bool,
@@ -645,7 +663,7 @@ fn record_shape(
 ) -> Result<RecordShape,String> {
     fn visit(
         id:&str,prefix:&str,offset:u32,layouts:&[CheckedRecordLayout],
-        out:&mut Vec<(String,u32,u8)>,
+        out:&mut Vec<(String,u32,u8,bool)>,
         regions:&mut Vec<RecordRegion>,
     )->Result<(),String> {
         let record=layouts.iter().find(|r|r.declaration==id)
@@ -658,9 +676,10 @@ fn record_shape(
                 .ok_or("record field byte offset overflow")?;
             let path=format!("{prefix}{}",field.name);
             match &field.ty {
-                CheckedRecordFieldType::Integer=>out.push((path,field_offset,32)),
-                CheckedRecordFieldType::Byte=>out.push((path,field_offset,8)),
-                CheckedRecordFieldType::Pointer(_)=>out.push((path,field_offset,64)),
+                CheckedRecordFieldType::Integer=>out.push((path,field_offset,32,false)),
+                CheckedRecordFieldType::Byte=>out.push((path,field_offset,8,false)),
+                CheckedRecordFieldType::Boolean=>out.push((path,field_offset,8,true)),
+                CheckedRecordFieldType::Pointer(_)=>out.push((path,field_offset,64,false)),
                 CheckedRecordFieldType::Record(child)=>{
                     let nested=layouts.iter().find(|r|&r.declaration==child)
                         .ok_or("checked nested region layout missing")?;
@@ -691,7 +710,7 @@ fn record_shape(
         return Err("record layout leaf order disagrees with checked field projection".into());
     }
     let size=layout.size_bytes;
-    for (_,offset,bits) in &leaves {
+    for (_,offset,bits,_) in &leaves {
         if offset.checked_add(u32::from(*bits)/8).is_none_or(|end|end>size) {
             return Err("record leaf exceeds verified byte object extent".into());
         }
@@ -700,6 +719,7 @@ fn record_shape(
     Ok(RecordShape {
         fields:legacy_fields.to_vec(),
         bytes:leaves.iter().map(|x|(x.1,x.2)).collect(),
+        booleans:leaves.iter().map(|x|x.3).collect(),
         regions,has_byte,words:size.div_ceil(4),
     })
 }
@@ -741,13 +761,17 @@ fn checked_pointer_object(
             let path=format!("{prefix}{}",field.name);
             match &field.ty {
                 CheckedRecordFieldType::Integer=>out.push(PointerField {
-                    path,offset_bytes:offset,bits:32,target_record:None,
+                    path,offset_bytes:offset,bits:32,target_record:None,boolean:false,
                 }),
                 CheckedRecordFieldType::Byte=>out.push(PointerField {
-                    path,offset_bytes:offset,bits:8,target_record:None,
+                    path,offset_bytes:offset,bits:8,target_record:None,boolean:false,
+                }),
+                CheckedRecordFieldType::Boolean=>out.push(PointerField {
+                    path,offset_bytes:offset,bits:8,target_record:None,boolean:true,
                 }),
                 CheckedRecordFieldType::Pointer(target)=>out.push(PointerField {
                     path,offset_bytes:offset,bits:64,target_record:Some(target.clone()),
+                    boolean:false,
                 }),
                 CheckedRecordFieldType::Record(child)=>visit(
                     child,&format!("{path}."),offset,layouts,out)?,
@@ -809,6 +833,9 @@ fn resolve_pointer_access(
         let field=shape.fields.iter().find(|f|f.path==path)
             .ok_or("pointer field is absent from checked record layout")?;
         if cursor==d.sels.len() {
+            if field.boolean {
+                return Err("BOOLEAN pointer record fields require explicit ABI admission".into());
+            }
             return Ok(PointerAccess {
                 root:*root,hops,offset:field.offset_bytes,bits:field.bits,
                 target:field.target_record.clone(),
@@ -856,9 +883,15 @@ fn record_field(records:&RecordObjects, base:&str, field:&str)->Result<Expr,Stri
         .ok_or_else(||format!("unsupported record field {base}.{field}"))?;
     if shape.has_byte {
         let (byte_offset,bits)=shape.bytes[offset];
-        Ok(Expr::RecordField {
-            array:*object,byte_offset,bits,
-        })
+        if shape.booleans[offset] {
+            Ok(Expr::BooleanRecordField {
+                array:*object,byte_offset,
+            })
+        } else {
+            Ok(Expr::RecordField {
+                array:*object,byte_offset,bits,
+            })
+        }
     } else {
         Ok(Expr::ArrayElement {
             array:*object,index:Box::new(Expr::Integer(offset as i32).into()),
@@ -875,6 +908,9 @@ fn record_store(
         },
         Expr::RecordField {array,byte_offset,bits}=>Stmt::AssignRecordField {
             array,byte_offset,bits,value,
+        },
+        Expr::BooleanRecordField {array,byte_offset}=>Stmt::AssignBooleanRecordField {
+            array,byte_offset,value,
         },
         _=>return Err("checked record selector must refer to a scalar field".into()),
     })
@@ -917,7 +953,7 @@ struct RecordByteRegion {
     array: usize,
     offset: u32,
     size: u32,
-    leaves: Vec<(String,u32,u8)>,
+    leaves: Vec<(String,u32,u8,bool)>,
 }
 fn record_byte_region(
     records:&RecordObjects,root:&str,path:&str,
@@ -926,13 +962,14 @@ fn record_byte_region(
     let region=shape.regions.iter().find(|r|r.path==path)?;
     let prefix=if path.is_empty() {String::new()} else {format!("{path}.")};
     let mut leaves=Vec::new();
-    for (name,(offset,width)) in shape.fields.iter().zip(&shape.bytes) {
+    for ((name,(offset,width)),boolean) in shape.fields.iter()
+        .zip(&shape.bytes).zip(&shape.booleans) {
         if let Some(relative_name)=name.strip_prefix(&prefix) {
             let relative_offset=offset.checked_sub(region.offset)?;
             if relative_offset.checked_add(u32::from(*width)/8)?>region.size {
                 return None;
             }
-            leaves.push((relative_name.to_string(),relative_offset,*width));
+            leaves.push((relative_name.to_string(),relative_offset,*width,*boolean));
         }
     }
     if leaves.is_empty() || region.offset.checked_add(region.size)?>shape.words*4 {
