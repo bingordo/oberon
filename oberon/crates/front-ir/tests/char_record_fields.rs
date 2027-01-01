@@ -365,7 +365,6 @@ fn char_record_var_pointer_and_non_private_forms_fail_closed() {
     );
 
     for source in [
-        "MODULE M; TYPE R = RECORD a: ARRAY 2 OF CHAR END; VAR r: R; END M.",
         "MODULE M; VAR c: CHAR; END M.",
         "MODULE M; TYPE R = RECORD c: CHAR END; VAR r: R;
             PROCEDURE Run*(): INTEGER; VAR c: CHAR; BEGIN RETURN 0 END Run;

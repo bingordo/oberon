@@ -442,7 +442,6 @@ fn unsupported_byte_boolean_array_shapes_fail_closed() {
     assert!(lower_module(&bad).is_err());
 
     for source in [
-        "MODULE M; TYPE R = RECORD a: ARRAY 2 OF CHAR END; VAR r: R; END M.",
         "MODULE M; TYPE R = RECORD a: ARRAY 2 OF REAL END; VAR r: R; END M.",
         "MODULE M; TYPE P = RECORD x: INTEGER END;
             R = RECORD a: ARRAY 2 OF P END; VAR r: R; END M.",

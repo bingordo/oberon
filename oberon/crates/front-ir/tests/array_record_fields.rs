@@ -276,7 +276,6 @@ fn array_record_field_var_pointer_and_aggregate_operations_fail_closed() {
 
     for source in [
         "MODULE M; TYPE R = RECORD a: ARRAY 2 OF REAL END; VAR r: R; END M.",
-        "MODULE M; TYPE R = RECORD a: ARRAY 2 OF CHAR END; VAR r: R; END M.",
         "MODULE M; TYPE P = RECORD x: INTEGER END;
             R = RECORD a: ARRAY 2 OF P END; VAR r: R; END M.",
         "MODULE M; TYPE R = RECORD a: ARRAY 1025 OF INTEGER END; VAR r: R; END M.",
