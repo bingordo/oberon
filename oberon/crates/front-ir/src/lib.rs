@@ -385,9 +385,6 @@ fn record_fields(ty: &TypeExpr, types: &HashMap<String, Vec<String>>,
                     } else {
                         result.push(name.clone());
                     }
-                    if result.len()>1024 {
-                        return Err("native INTEGER record exceeds 1024 words".into());
-                    }
                 }
             }
             if result.is_empty() {
@@ -523,18 +520,12 @@ fn checked_record_layout(
                     });
                     extent = extent.checked_add(bytes)
                         .ok_or("checked record layout size overflow")?;
-                    if extent > 4096 {
-                        return Err("native INTEGER record exceeds 1024 words".into());
-                    }
                 }
             }
             if extent == 0 {
                 return Err("empty checked record layout unsupported".into());
             }
             let total=align_checked_record(extent,alignment)?;
-            if total>4096 {
-                return Err("checked record object exceeds maximum byte size".into());
-            }
             layouts.push(CheckedRecordLayout {
                 declaration: identity.into(), base: parent,
                 fields: out, size_bytes: total, alignment_bytes: alignment,
@@ -685,7 +676,7 @@ fn checked_pointer_object(
         .ok_or("pointer target has no checked record fields")?;
     let layout=layouts.iter().find(|r|r.declaration==record)
         .ok_or("pointer target layout missing")?;
-    if layout.size_bytes==0 || layout.size_bytes>4096 ||
+    if layout.size_bytes==0 ||
         !matches!(layout.alignment_bytes,1|4|8) {
         return Err("unsupported pointer target extent/alignment".into());
     }
