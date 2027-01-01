@@ -347,6 +347,24 @@ pub enum Expr {
         dims: Vec<u32>,
         indices: Vec<LocatedExpr>,
     },
+    /// Source-checked BYTE element in a fixed BYTE array field of private
+    /// record storage. The byte offset is the field start and every source
+    /// dimension is bounds checked independently before an unsigned byte
+    /// load, never an unchecked word reinterpretation.
+    RecordByteArrayElement {
+        array: usize,
+        byte_offset: u32,
+        dims: Vec<u32>,
+        indices: Vec<LocatedExpr>,
+    },
+    /// Source-checked BOOLEAN element in a fixed BOOLEAN array field of
+    /// private record storage, projected as a native BOOLEAN.
+    RecordBooleanArrayElement {
+        array: usize,
+        byte_offset: u32,
+        dims: Vec<u32>,
+        indices: Vec<LocatedExpr>,
+    },
     /// Checked dereference of a private pointer to a source-checked record.
     PointerField { pointer: usize, byte_offset: u32, bits: u8 },
     PointerChainField {pointer:usize,hops:Vec<u32>,byte_offset:u32,bits:u8},
@@ -425,6 +443,22 @@ pub enum Stmt {
         indices: Vec<LocatedExpr>,
         value: LocatedExpr,
     },
+    /// Ordered checked BYTE write to a fixed BYTE array field element.
+    AssignRecordByteArrayElement {
+        array: usize,
+        byte_offset: u32,
+        dims: Vec<u32>,
+        indices: Vec<LocatedExpr>,
+        value: LocatedExpr,
+    },
+    /// Ordered checked BOOLEAN write to a fixed BOOLEAN array field element.
+    AssignRecordBooleanArrayElement {
+        array: usize,
+        byte_offset: u32,
+        dims: Vec<u32>,
+        indices: Vec<LocatedExpr>,
+        value: LocatedExpr,
+    },
     AssignPointerField {pointer:usize,byte_offset:u32,bits:u8,value:LocatedExpr},
     NewPointer {pointer:usize,bytes:u32},
     AssignPointer {pointer:usize,source:Option<usize>},
@@ -470,12 +504,15 @@ fn record_fields(ty: &TypeExpr, types: &HashMap<String, Vec<String>>,
             } else { Vec::new() };
             for field in fields {
                 let array=if let TypeExpr::Array{dims,elem,..}=&field.ty {
-                    if !matches!(elem.as_ref(),
-                        TypeExpr::Named(q,_) if q.as_slice()==["INTEGER"]) {
-                        return Err("record array fields require fixed INTEGER elements".into());
-                    }
+                    let element_bytes=match elem.as_ref() {
+                        TypeExpr::Named(q,_) if q.as_slice()==["INTEGER"]=>4,
+                        TypeExpr::Named(q,_) if
+                            q.as_slice()==["BYTE"] || q.as_slice()==["BOOLEAN"]=>1,
+                        _=>return Err(
+                            "record array fields require fixed INTEGER, BYTE or BOOLEAN elements".into()),
+                    };
                     let (dims,_)=checked_array_dimensions(dims,constants)?;
-                    Some(checked_array_leaf_offsets(&dims)?)
+                    Some(checked_array_leaf_offsets(&dims,element_bytes)?)
                 } else {None};
                 let scalar=matches!(&field.ty,
                     TypeExpr::Named(q,_) if q.as_slice()==["INTEGER"] ||
@@ -559,7 +596,7 @@ pub enum CheckedRecordFieldType {
     /// projection stays distinct from BYTE and INTEGER storage.
     Char,
     Record(String),
-    /// A fixed array field, currently restricted to checked INTEGER elements.
+    /// A fixed array field of checked INTEGER, BYTE or BOOLEAN elements.
     /// Dimensions are in source order and every runtime subscript is checked.
     Array {
         element: Box<CheckedRecordFieldType>,
@@ -637,13 +674,20 @@ fn checked_record_layout(
                             CheckedRecordFieldType::Boolean,
                         (TypeExpr::Named(q, _), None) if q.as_slice() == ["CHAR"] =>
                             CheckedRecordFieldType::Char,
-                        (TypeExpr::Array { dims, elem, .. }, None)
-                            if matches!(elem.as_ref(),
-                                TypeExpr::Named(q, _) if q.as_slice() == ["INTEGER"]) =>
-                        {
+                        (TypeExpr::Array { dims, elem, .. }, None) => {
+                            let element = match elem.as_ref() {
+                                TypeExpr::Named(q, _) if q.as_slice() == ["INTEGER"] =>
+                                    CheckedRecordFieldType::Integer,
+                                TypeExpr::Named(q, _) if q.as_slice() == ["BYTE"] =>
+                                    CheckedRecordFieldType::Byte,
+                                TypeExpr::Named(q, _) if q.as_slice() == ["BOOLEAN"] =>
+                                    CheckedRecordFieldType::Boolean,
+                                _ => return Err(
+                                    "checked record field arrays support only INTEGER, BYTE or BOOLEAN elements".into()),
+                            };
                             let (dims, _) = checked_array_dimensions(dims, constants)?;
                             CheckedRecordFieldType::Array {
-                                element: Box::new(CheckedRecordFieldType::Integer),
+                                element: Box::new(element),
                                 dims,
                             }
                         }
@@ -655,7 +699,7 @@ fn checked_record_layout(
                             CheckedRecordFieldType::Pointer(
                                 pointer_record_target(&field.ty,pointers,named)?
                                     .ok_or("pointer field has no nominal record target")?),
-                        _ => return Err("checked record field needs INTEGER, BYTE, BOOLEAN, CHAR, fixed INTEGER array, pointer or record".into()),
+                        _ => return Err("checked record field needs INTEGER, BYTE, BOOLEAN, CHAR, fixed INTEGER/BYTE/BOOLEAN array, pointer or record".into()),
                     };
                     let (bytes,align) = match &kind {
                         CheckedRecordFieldType::Integer => (4,4),
@@ -663,12 +707,16 @@ fn checked_record_layout(
                         CheckedRecordFieldType::Boolean => (1,1),
                         CheckedRecordFieldType::Char => (1,1),
                         CheckedRecordFieldType::Array { element, dims } => {
-                            if !matches!(element.as_ref(), CheckedRecordFieldType::Integer) {
-                                return Err("checked record arrays support only INTEGER elements".into());
-                            }
+                            let (element_bytes, alignment) = match element.as_ref() {
+                                CheckedRecordFieldType::Integer => (4, 4),
+                                CheckedRecordFieldType::Byte
+                                | CheckedRecordFieldType::Boolean => (1, 1),
+                                _ => return Err(
+                                    "checked record arrays support only INTEGER, BYTE or BOOLEAN elements".into()),
+                            };
                             let total=checked_record_array_total(dims)?;
-                            (total.checked_mul(4)
-                                .ok_or("checked record array byte extent overflow")?,4)
+                            (total.checked_mul(element_bytes)
+                                .ok_or("checked record array byte extent overflow")?,alignment)
                         }
                         CheckedRecordFieldType::Pointer(_) => (8,8),
                         CheckedRecordFieldType::Record(id) => {
@@ -727,11 +775,36 @@ struct RecordArrayField {
     path: String,
     offset: u32,
     dims: Vec<u32>,
+    kind: RecordArrayKind,
 }
 /// Source scalar kind of one native record leaf. Consumers use it to choose
 /// dedicated BOOLEAN/CHAR projections instead of reinterpreting bytes.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum RecordLeafType { Integer, Byte, Boolean, Char, Pointer }
+/// Element kind of a fixed record-array field. Only checked scalar elements
+/// are admitted; dedicated projections keep BYTE and BOOLEAN distinct.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum RecordArrayKind { Integer, Byte, Boolean }
+impl RecordArrayKind {
+    fn from_element(element:&CheckedRecordFieldType)->Result<Self,String> {
+        match element {
+            CheckedRecordFieldType::Integer=>Ok(Self::Integer),
+            CheckedRecordFieldType::Byte=>Ok(Self::Byte),
+            CheckedRecordFieldType::Boolean=>Ok(Self::Boolean),
+            _=>Err("checked record arrays support only INTEGER, BYTE or BOOLEAN elements".into()),
+        }
+    }
+    fn element_bytes(self)->u32 {
+        match self { Self::Integer=>4, Self::Byte|Self::Boolean=>1 }
+    }
+    fn leaf(self)->(u8,RecordLeafType) {
+        match self {
+            Self::Integer=>(32,RecordLeafType::Integer),
+            Self::Byte=>(8,RecordLeafType::Byte),
+            Self::Boolean=>(8,RecordLeafType::Boolean),
+        }
+    }
+}
 #[derive(Clone,Debug)]
 struct RecordShape {
     fields: Vec<String>,
@@ -767,16 +840,15 @@ fn record_shape(
                 CheckedRecordFieldType::Boolean=>out.push((path,field_offset,8,RecordLeafType::Boolean)),
                 CheckedRecordFieldType::Char=>out.push((path,field_offset,8,RecordLeafType::Char)),
                 CheckedRecordFieldType::Array { element, dims }=>{
-                    if !matches!(element.as_ref(), CheckedRecordFieldType::Integer) {
-                        return Err("checked record arrays support only INTEGER elements".into());
-                    }
+                    let kind=RecordArrayKind::from_element(element)?;
                     arrays.push(RecordArrayField {
-                        path:path.clone(),offset:field_offset,dims:dims.clone(),
+                        path:path.clone(),offset:field_offset,dims:dims.clone(),kind,
                     });
-                    for (suffix,element_offset) in checked_array_leaf_offsets(dims)? {
+                    let (bits,leaf)=kind.leaf();
+                    for (suffix,element_offset) in checked_array_leaf_offsets(dims,kind.element_bytes())? {
                         let leaf_offset=field_offset.checked_add(element_offset)
                             .ok_or("record array leaf offset overflow")?;
-                        out.push((format!("{path}{suffix}"),leaf_offset,32,RecordLeafType::Integer));
+                        out.push((format!("{path}{suffix}"),leaf_offset,bits,leaf));
                     }
                 }
                 CheckedRecordFieldType::Pointer(_)=>out.push((path,field_offset,64,RecordLeafType::Pointer)),
@@ -873,18 +945,17 @@ fn checked_pointer_object(
                     path,offset_bytes:offset,bits:8,target_record:None,boolean:false,char:true,
                 }),
                 CheckedRecordFieldType::Array { element, dims }=>{
-                    if !matches!(element.as_ref(), CheckedRecordFieldType::Integer) {
-                        return Err("pointer target record arrays support only INTEGER elements".into());
-                    }
-                    for (suffix,element_offset) in checked_array_leaf_offsets(dims)? {
+                    let kind=RecordArrayKind::from_element(element)?;
+                    let (bits,leaf)=kind.leaf();
+                    for (suffix,element_offset) in checked_array_leaf_offsets(dims,kind.element_bytes())? {
                         let leaf_offset=offset.checked_add(element_offset)
                             .ok_or("pointer target array leaf offset overflow")?;
                         out.push(PointerField {
                             path:format!("{path}{suffix}"),
                             offset_bytes:leaf_offset,
-                            bits:32,
+                            bits,
                             target_record:None,
-                            boolean:false,
+                            boolean:matches!(leaf,RecordLeafType::Boolean),
                             char:false,
                         });
                     }
@@ -1001,12 +1072,12 @@ fn pointer_value(
 type RecordObjects = HashMap<String,(usize,RecordShape)>;
 fn record_array_field(
     records:&RecordObjects, base:&str, path:&str,
-)->Result<(usize,u32,Vec<u32>),String> {
+)->Result<(usize,u32,Vec<u32>,RecordArrayKind),String> {
     let (object,shape)=records.get(base)
         .ok_or_else(||format!("unsupported record object {base}"))?;
     let field=shape.array_fields.iter().find(|field|field.path==path)
         .ok_or_else(||format!("unsupported record array field {base}.{path}"))?;
-    Ok((*object,field.offset,field.dims.clone()))
+    Ok((*object,field.offset,field.dims.clone(),field.kind))
 }
 /// Resolve a checked direct record-array designator `record.field[idx,...]`
 /// with one or more field selectors before the final indexed selector.
@@ -1291,7 +1362,10 @@ fn checked_record_array_total(dims:&[u32])->Result<u32,String> {
 /// Row-major element suffix and byte offset for every fixed array element.
 /// The field starts at its checked alignment and INTEGER elements are four
 /// bytes with no inter-element padding, so offsets are exact layout proofs.
-fn checked_array_leaf_offsets(dims:&[u32])->Result<Vec<(String,u32)>,String> {
+fn checked_array_leaf_offsets(dims:&[u32],element_bytes:u32)->Result<Vec<(String,u32)>,String> {
+    if !matches!(element_bytes,1|4) {
+        return Err("unsupported record array element byte width".into());
+    }
     let total=checked_record_array_total(dims)?;
     let mut leaves=Vec::with_capacity(total as usize);
     for linear in 0..total {
@@ -1303,7 +1377,7 @@ fn checked_array_leaf_offsets(dims:&[u32])->Result<Vec<(String,u32)>,String> {
         }
         let suffix=format!("[{}]",indices.iter()
             .map(u32::to_string).collect::<Vec<_>>().join(","));
-        let offset=linear.checked_mul(4)
+        let offset=linear.checked_mul(element_bytes)
             .ok_or("record array leaf offset overflow")?;
         leaves.push((suffix,offset));
     }
@@ -1364,6 +1438,7 @@ enum CheckedPlace {
     RecordLeaf(Expr),
     RecordArrayElement {
         array:usize,byte_offset:u32,dims:Vec<u32>,indices:Vec<LocatedExpr>,
+        kind:RecordArrayKind,
     },
 }
 
@@ -1390,9 +1465,17 @@ impl CheckedPlace {
             Self::RecordLeaf(Expr::RecordField{array,byte_offset,bits:32})=>{
                 Ok(Expr::AddressOfRecordField{array,byte_offset,bits:32})
             }
-            Self::RecordArrayElement {array,byte_offset,dims,indices} if !address=>
-                Ok(Expr::RecordArrayElement {
-                    array,byte_offset,dims,indices,
+            Self::RecordArrayElement {array,byte_offset,dims,indices,kind} if !address=>
+                Ok(match kind {
+                    RecordArrayKind::Integer=>Expr::RecordArrayElement {
+                        array,byte_offset,dims,indices,
+                    },
+                    RecordArrayKind::Byte=>Expr::RecordByteArrayElement {
+                        array,byte_offset,dims,indices,
+                    },
+                    RecordArrayKind::Boolean=>Expr::RecordBooleanArrayElement {
+                        array,byte_offset,dims,indices,
+                    },
                 }),
             Self::RecordArrayElement {..}=>Err(
                 "VAR record actual must select a checked INTEGER leaf".into()),
@@ -1445,7 +1528,7 @@ fn lower_checked_place(
         _selectors if record_array_selector(actual).is_some()=>{
             let (path,indices)=record_array_selector(actual)
                 .expect("checked array selector");
-            let (array,byte_offset,dims)=record_array_field(records,root,&path)?;
+            let (array,byte_offset,dims,kind)=record_array_field(records,root,&path)?;
             if indices.len()!=dims.len() {
                 return Err("record array element requires one index per dimension".into());
             }
@@ -1453,7 +1536,7 @@ fn lower_checked_place(
                 lower_expr(index,names,arrays,records,pointers,functions,constants))
                 .collect::<Result<Vec<_>,_>>()?;
             Ok(CheckedPlace::RecordArrayElement {
-                array,byte_offset,dims,indices:lowered,
+                array,byte_offset,dims,indices:lowered,kind,
             })
         }
         _=>Err("unsupported checked source designator place".into()),
@@ -1824,7 +1907,7 @@ fn lower_stmts(stmts: &[OberonStmt], names: &HashMap<&str, usize>,
                 record_array_selector(target).is_some() => {
                 let (path,indices)=record_array_selector(target)
                     .expect("checked record array selector");
-                let (array,byte_offset,dims)=record_array_field(records,&target.base[0],&path)?;
+                let (array,byte_offset,dims,kind)=record_array_field(records,&target.base[0],&path)?;
                 if indices.len()!=dims.len() {
                     return Err("record array element assignment requires one index per dimension".into());
                 }
@@ -1832,9 +1915,18 @@ fn lower_stmts(stmts: &[OberonStmt], names: &HashMap<&str, usize>,
                     lower_expr(index,names,arrays,records,pointers,functions,constants))
                     .collect::<Result<Vec<_>,_>>()?;
                 let value=lower_expr(value,names,arrays,records,pointers,functions,constants)?;
-                out.push(LocatedStmt::new(s.span.lo, Stmt::AssignRecordArrayElement {
-                    array,byte_offset,dims,indices:lowered,value,
-                }));
+                let kind=match kind {
+                    RecordArrayKind::Integer=>Stmt::AssignRecordArrayElement {
+                        array,byte_offset,dims,indices:lowered,value,
+                    },
+                    RecordArrayKind::Byte=>Stmt::AssignRecordByteArrayElement {
+                        array,byte_offset,dims,indices:lowered,value,
+                    },
+                    RecordArrayKind::Boolean=>Stmt::AssignRecordBooleanArrayElement {
+                        array,byte_offset,dims,indices:lowered,value,
+                    },
+                };
+                out.push(LocatedStmt::new(s.span.lo, kind));
                 continue;
             }
             StmtKind::Assign { target, value } if target.base.len()==1 &&
