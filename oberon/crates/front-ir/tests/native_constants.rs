@@ -57,8 +57,9 @@ fn non_native_constants_and_invalid_lengths_fail_closed() {
         CONST N = 0;
         VAR x: ARRAY N OF INTEGER;
         END BadExtent.").is_err());
-    assert!(lower_module("MODULE BadExtent;
+    let module = lower_module("MODULE LargeExtent;
         CONST N = 2048;
         VAR x: ARRAY N OF INTEGER;
-        END BadExtent.").is_err());
+        END LargeExtent.").expect("checked positive constant extent");
+    assert_eq!(module.global_arrays[0].length, 2048);
 }
