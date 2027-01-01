@@ -44,7 +44,9 @@ pub fn check_module_recovering_with_lines(
     (module, diagnostics, lines)
 }
 
-fn check_parsed_module(
+/// Check an already-parsed module, retaining any diagnostics the parse
+/// already produced, so consumers need not parse the same source twice.
+pub fn check_parsed_module(
     module: Option<Module>,
     mut diags: Vec<Diagnostic>,
     interfaces: &[Interface],

@@ -47,6 +47,82 @@ pub fn checked_scalar_interface_with_imports(
         return Err(format!("Oberon interface semantic or syntax error: {diagnostic:?}"));
     }
     let module=checked.ok_or("missing checked Oberon module")?;
+    scalar_interface_from_checked(&module)
+}
+
+/// A module parsed once while its AST and source-line index are retained, so
+/// dependency discovery, semantic checking and lowering can share the parse
+/// instead of each lexing the same source again. The AST stays private:
+/// consumers use [`ParsedOberonModule::dependencies`] and
+/// [`ParsedOberonModule::check`].
+#[derive(Clone,Debug)]
+pub struct ParsedOberonModule {
+    module:syntax::ast::Module,
+    source_lines:syntax::lexer::SourceLines,
+}
+
+/// A module whose retained AST passed semantic checking against the given
+/// imports. It can be projected to a scalar interface or lowered exactly
+/// once; neither operation re-parses or re-checks the source.
+#[derive(Clone,Debug)]
+pub struct CheckedOberonModule {
+    module:syntax::ast::Module,
+    source_lines:syntax::lexer::SourceLines,
+}
+
+/// Strictly parse `source` once, keeping the AST for a later
+/// [`ParsedOberonModule::check`] against resolved import interfaces.
+pub fn parse_oberon_module(source:&str)->Result<ParsedOberonModule,String> {
+    let (module,source_lines)=syntax::parse_module_with_lines(source)
+        .map_err(|error|format!("Oberon parse error: {error:?}"))?;
+    Ok(ParsedOberonModule { module,source_lines })
+}
+
+impl ParsedOberonModule {
+    /// Declared module name, imports and initializer presence, read from the
+    /// retained AST without another parse.
+    pub fn dependencies(&self)->ModuleDependencies {
+        ModuleDependencies {
+            module:self.module.name.clone(),
+            imports:self.module.imports.iter().map(|import|import.module.clone()).collect(),
+            has_initializer:!self.module.body.is_empty(),
+        }
+    }
+
+    /// Semantically check the retained AST once against checked import
+    /// interfaces, preserving the source-line index collected during the
+    /// parse. No source text is consulted again.
+    pub fn check(self,interfaces:&[Interface])->Result<CheckedOberonModule,String> {
+        let (checked,diagnostics)=sema::check_parsed_module(
+            Some(self.module),Vec::new(),interfaces);
+        if let Some(diagnostic)=diagnostics.iter().find(|d|d.is_error()) {
+            return Err(format!("Oberon semantic or syntax error: {diagnostic:?}"));
+        }
+        let module=checked.ok_or("Oberon parser did not produce a module")?;
+        Ok(CheckedOberonModule { module,source_lines:self.source_lines })
+    }
+}
+
+impl CheckedOberonModule {
+    /// The scalar `.sym` interface of this already-checked module, using
+    /// the same admission restrictions as
+    /// [`checked_scalar_interface_with_imports`] but no second check.
+    pub fn scalar_interface(&self)->Result<Interface,String> {
+        scalar_interface_from_checked(&self.module)
+    }
+
+    /// Lower this already-checked module against the same import interfaces
+    /// used for the check, without re-parsing or re-checking the source.
+    pub fn lower_with_record_objects_and_interfaces(
+        self,interfaces:&[Interface],
+    )->Result<CheckedRecordProjection,String> {
+        lower_checked_module(self.module,self.source_lines,interfaces)
+    }
+}
+
+fn scalar_interface_from_checked(
+    module:&syntax::ast::Module,
+)->Result<Interface,String> {
     if module.decls.types.iter().any(|x|x.export) ||
        module.decls.vars.iter().any(|x|x.names.iter().any(|(_,export)|*export)) ||
        module.decls.consts.iter().any(|x|x.export) {
@@ -78,7 +154,7 @@ pub fn checked_scalar_interface_with_imports(
         });
     }
     Ok(Interface {
-        module:module.name,
+        module:module.name.clone(),
         imports:module.imports.iter().map(|import|import.module.clone()).collect(),
         items,
     })
@@ -173,6 +249,9 @@ pub struct PointerField {
     pub bits: u8,
     /// Required for chained typed dereferences, never inferred from bits.
     pub target_record: Option<String>,
+    /// A checked BOOLEAN leaf has no pointer-field ABI yet; consumers must
+    /// reject it rather than reading its native Boolean byte as an INTEGER.
+    pub boolean: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PointerObject {
@@ -248,6 +327,19 @@ pub enum Expr {
     /// existing declared local/global storage root, with width 8 or 32.
     /// No free pointer, by-value record ABI or arbitrary byte access.
     RecordField { array: usize, byte_offset: u32, bits: u8 },
+    /// Source-checked BOOLEAN leaf in private record storage. Its exact
+    /// byte offset comes from checked record layout and its value is a
+    /// native BOOLEAN, never an unchecked INTEGER reinterpretation.
+    BooleanRecordField { array: usize, byte_offset: u32 },
+    /// Source-checked INTEGER element in a fixed array field of private
+    /// record storage. The byte offset is the field start within the checked
+    /// root; every source dimension is bounds checked independently.
+    RecordArrayElement {
+        array: usize,
+        byte_offset: u32,
+        dims: Vec<u32>,
+        indices: Vec<LocatedExpr>,
+    },
     /// Checked dereference of a private pointer to a source-checked record.
     PointerField { pointer: usize, byte_offset: u32, bits: u8 },
     PointerChainField {pointer:usize,hops:Vec<u32>,byte_offset:u32,bits:u8},
@@ -312,6 +404,16 @@ pub enum Stmt {
     AssignMultiArray { array: usize, indices: Vec<LocatedExpr>, dims: Vec<u32>, value: LocatedExpr },
     /// Ordered byte-exact private record leaf write; widths 8/32 only.
     AssignRecordField { array: usize, byte_offset: u32, bits: u8, value: LocatedExpr },
+    /// Ordered checked BOOLEAN private record leaf write.
+    AssignBooleanRecordField { array: usize, byte_offset: u32, value: LocatedExpr },
+    /// Ordered checked INTEGER write to a fixed-array record field element.
+    AssignRecordArrayElement {
+        array: usize,
+        byte_offset: u32,
+        dims: Vec<u32>,
+        indices: Vec<LocatedExpr>,
+        value: LocatedExpr,
+    },
     AssignPointerField {pointer:usize,byte_offset:u32,bits:u8,value:LocatedExpr},
     NewPointer {pointer:usize,bytes:u32},
     AssignPointer {pointer:usize,source:Option<usize>},
@@ -339,7 +441,7 @@ pub enum Stmt {
 // with 4-byte fields and an addressable allocation root. No record ABI,
 // pointer exposure, record extension or heterogeneous fields are inferred.
 fn record_fields(ty: &TypeExpr, types: &HashMap<String, Vec<String>>,
-    pointers:&HashMap<String,String>)
+    pointers:&HashMap<String,String>, constants:&CheckedConstants)
     -> Result<Option<Vec<String>>, String>
 {
     match ty {
@@ -356,14 +458,22 @@ fn record_fields(ty: &TypeExpr, types: &HashMap<String, Vec<String>>,
                     .ok_or("unsupported record extension base")?
             } else { Vec::new() };
             for field in fields {
+                let array=if let TypeExpr::Array{dims,elem,..}=&field.ty {
+                    if !matches!(elem.as_ref(),
+                        TypeExpr::Named(q,_) if q.as_slice()==["INTEGER"]) {
+                        return Err("record array fields require fixed INTEGER elements".into());
+                    }
+                    let (dims,_)=checked_array_dimensions(dims,constants)?;
+                    Some(checked_array_leaf_offsets(&dims)?)
+                } else {None};
                 let scalar=matches!(&field.ty,
                     TypeExpr::Named(q,_) if q.as_slice()==["INTEGER"] ||
-                        q.as_slice()==["BYTE"] ||
+                        q.as_slice()==["BYTE"] || q.as_slice()==["BOOLEAN"] ||
                         (q.len()==1 && pointers.contains_key(&q[0])))
                     || matches!(&field.ty,TypeExpr::Pointer(_,_));
-                let nested=if scalar {None} else {
-                    Some(record_fields(&field.ty,types,pointers)?
-                        .ok_or("record fields must use checked scalar, pointer or record types")?)
+                let nested=if scalar || array.is_some() {None} else {
+                    Some(record_fields(&field.ty,types,pointers,constants)?
+                        .ok_or("record fields must use checked scalar, array, pointer or record types")?)
                 };
                 for (name, _) in &field.names {
                     // Oberon accepts an extension that hides a base field,
@@ -372,11 +482,18 @@ fn record_fields(ty: &TypeExpr, types: &HashMap<String, Vec<String>>,
                     // silently picking the first offset would miscompile.
                     // Reject until source field declaration IDs are retained.
                     if result.iter().any(|path|
-                        path.split('.').next() == Some(name.as_str())) {
+                        path.split(['.', '[']).next() == Some(name.as_str())) {
                         return Err(format!(
                             "record field {name} hides another field; native layout needs declaration identity"));
                     }
-                    if let Some(paths)=&nested {
+                    if let Some(leaves)=&array {
+                        for (suffix,_) in leaves {
+                            result.push(format!("{name}{suffix}"));
+                            if result.len()>1024 {
+                                return Err("native INTEGER record exceeds 1024 words".into());
+                            }
+                        }
+                    } else if let Some(paths)=&nested {
                         for path in paths {
                             // Dots are not legal Oberon identifier characters.
                             // Hence this path is unambiguous for nested fields.
@@ -423,7 +540,16 @@ pub struct CheckedRecordField {
 pub enum CheckedRecordFieldType {
     Integer,
     Byte,
+    /// A source BOOLEAN stored in one byte, matching the native TypeId
+    /// Boolean storage width while remaining private object metadata.
+    Boolean,
     Record(String),
+    /// A fixed array field, currently restricted to checked INTEGER elements.
+    /// Dimensions are in source order and every runtime subscript is checked.
+    Array {
+        element: Box<CheckedRecordFieldType>,
+        dims: Vec<u32>,
+    },
     /// A full-width pointer to a nominal record; the pointee is not embedded
     /// and may be declared later (including self-referential record cycles).
     Pointer(String),
@@ -464,6 +590,7 @@ fn checked_record_layout(
     identity: &str,
     named: &HashMap<String, String>,
     pointers: &HashMap<String,String>,
+    constants: &CheckedConstants,
     layouts: &mut Vec<CheckedRecordLayout>,
 ) -> Result<Option<String>, String> {
     match ty {
@@ -485,12 +612,24 @@ fn checked_record_layout(
             for field in fields {
                 for (name, _) in &field.names {
                     let child_id = format!("{identity}.{name}");
-                    let child = checked_record_layout(&field.ty,&child_id,named,pointers,layouts)?;
+                    let child = checked_record_layout(&field.ty,&child_id,named,pointers,constants,layouts)?;
                     let kind = match (&field.ty, child) {
                         (TypeExpr::Named(q, _), None) if q.as_slice() == ["INTEGER"] =>
                             CheckedRecordFieldType::Integer,
                         (TypeExpr::Named(q, _), None) if q.as_slice() == ["BYTE"] =>
                             CheckedRecordFieldType::Byte,
+                        (TypeExpr::Named(q, _), None) if q.as_slice() == ["BOOLEAN"] =>
+                            CheckedRecordFieldType::Boolean,
+                        (TypeExpr::Array { dims, elem, .. }, None)
+                            if matches!(elem.as_ref(),
+                                TypeExpr::Named(q, _) if q.as_slice() == ["INTEGER"]) =>
+                        {
+                            let (dims, _) = checked_array_dimensions(dims, constants)?;
+                            CheckedRecordFieldType::Array {
+                                element: Box::new(CheckedRecordFieldType::Integer),
+                                dims,
+                            }
+                        }
                         (_, Some(id)) => CheckedRecordFieldType::Record(id),
                         (TypeExpr::Named(q,_),None) if q.len()==1 &&
                             pointers.contains_key(&q[0]) =>
@@ -499,11 +638,20 @@ fn checked_record_layout(
                             CheckedRecordFieldType::Pointer(
                                 pointer_record_target(&field.ty,pointers,named)?
                                     .ok_or("pointer field has no nominal record target")?),
-                        _ => return Err("checked record field needs INTEGER, BYTE, pointer or record".into()),
+                        _ => return Err("checked record field needs INTEGER, BYTE, BOOLEAN, fixed INTEGER array, pointer or record".into()),
                     };
                     let (bytes,align) = match &kind {
                         CheckedRecordFieldType::Integer => (4,4),
                         CheckedRecordFieldType::Byte => (1,1),
+                        CheckedRecordFieldType::Boolean => (1,1),
+                        CheckedRecordFieldType::Array { element, dims } => {
+                            if !matches!(element.as_ref(), CheckedRecordFieldType::Integer) {
+                                return Err("checked record arrays support only INTEGER elements".into());
+                            }
+                            let total=checked_record_array_total(dims)?;
+                            (total.checked_mul(4)
+                                .ok_or("checked record array byte extent overflow")?,4)
+                        }
                         CheckedRecordFieldType::Pointer(_) => (8,8),
                         CheckedRecordFieldType::Record(id) => {
                             let nested=layouts.iter().find(|r|&r.declaration==id)
@@ -554,12 +702,22 @@ struct RecordRegion {
     offset: u32,
     size: u32,
 }
+/// Checked fixed array field projection. The path is the record field path
+/// without array brackets; every source dimension is checked at run time.
+#[derive(Clone,Debug)]
+struct RecordArrayField {
+    path: String,
+    offset: u32,
+    dims: Vec<u32>,
+}
 #[derive(Clone,Debug)]
 struct RecordShape {
     fields: Vec<String>,
     bytes: Vec<(u32,u8)>,
+    booleans: Vec<bool>,
     /// Every named nested record and the root; record leaves are excluded.
     regions: Vec<RecordRegion>,
+    array_fields: Vec<RecordArrayField>,
     has_byte: bool,
     words: u32,
 }
@@ -569,29 +727,44 @@ fn record_shape(
 ) -> Result<RecordShape,String> {
     fn visit(
         id:&str,prefix:&str,offset:u32,layouts:&[CheckedRecordLayout],
-        out:&mut Vec<(String,u32,u8)>,
+        out:&mut Vec<(String,u32,u8,bool)>,
         regions:&mut Vec<RecordRegion>,
+        arrays:&mut Vec<RecordArrayField>,
     )->Result<(),String> {
         let record=layouts.iter().find(|r|r.declaration==id)
             .ok_or("checked record object refers to missing record declaration")?;
         if let Some(base)=&record.base {
-            visit(base,prefix,offset,layouts,out,regions)?;
+            visit(base,prefix,offset,layouts,out,regions,arrays)?;
         }
         for field in &record.fields {
             let field_offset=offset.checked_add(field.offset_bytes)
                 .ok_or("record field byte offset overflow")?;
             let path=format!("{prefix}{}",field.name);
             match &field.ty {
-                CheckedRecordFieldType::Integer=>out.push((path,field_offset,32)),
-                CheckedRecordFieldType::Byte=>out.push((path,field_offset,8)),
-                CheckedRecordFieldType::Pointer(_)=>out.push((path,field_offset,64)),
+                CheckedRecordFieldType::Integer=>out.push((path,field_offset,32,false)),
+                CheckedRecordFieldType::Byte=>out.push((path,field_offset,8,false)),
+                CheckedRecordFieldType::Boolean=>out.push((path,field_offset,8,true)),
+                CheckedRecordFieldType::Array { element, dims }=>{
+                    if !matches!(element.as_ref(), CheckedRecordFieldType::Integer) {
+                        return Err("checked record arrays support only INTEGER elements".into());
+                    }
+                    arrays.push(RecordArrayField {
+                        path:path.clone(),offset:field_offset,dims:dims.clone(),
+                    });
+                    for (suffix,element_offset) in checked_array_leaf_offsets(dims)? {
+                        let leaf_offset=field_offset.checked_add(element_offset)
+                            .ok_or("record array leaf offset overflow")?;
+                        out.push((format!("{path}{suffix}"),leaf_offset,32,false));
+                    }
+                }
+                CheckedRecordFieldType::Pointer(_)=>out.push((path,field_offset,64,false)),
                 CheckedRecordFieldType::Record(child)=>{
                     let nested=layouts.iter().find(|r|&r.declaration==child)
                         .ok_or("checked nested region layout missing")?;
                     regions.push(RecordRegion {
                         path:path.clone(),offset:field_offset,size:nested.size_bytes,
                     });
-                    visit(child,&format!("{path}."),field_offset,layouts,out,regions)?;
+                    visit(child,&format!("{path}."),field_offset,layouts,out,regions,arrays)?;
                 },
             }
         }
@@ -610,12 +783,13 @@ fn record_shape(
     let mut regions=vec![RecordRegion {
         path:String::new(),offset:0,size:layout.size_bytes,
     }];
-    visit(identity,"",0,layouts,&mut leaves,&mut regions)?;
+    let mut array_fields=Vec::new();
+    visit(identity,"",0,layouts,&mut leaves,&mut regions,&mut array_fields)?;
     if leaves.iter().map(|x|x.0.as_str()).ne(legacy_fields.iter().map(String::as_str)) {
         return Err("record layout leaf order disagrees with checked field projection".into());
     }
     let size=layout.size_bytes;
-    for (_,offset,bits) in &leaves {
+    for (_,offset,bits,_) in &leaves {
         if offset.checked_add(u32::from(*bits)/8).is_none_or(|end|end>size) {
             return Err("record leaf exceeds verified byte object extent".into());
         }
@@ -624,7 +798,8 @@ fn record_shape(
     Ok(RecordShape {
         fields:legacy_fields.to_vec(),
         bytes:leaves.iter().map(|x|(x.1,x.2)).collect(),
-        regions,has_byte,words:size.div_ceil(4),
+        booleans:leaves.iter().map(|x|x.3).collect(),
+        regions,array_fields,has_byte,words:size.div_ceil(4),
     })
 }
 
@@ -665,13 +840,33 @@ fn checked_pointer_object(
             let path=format!("{prefix}{}",field.name);
             match &field.ty {
                 CheckedRecordFieldType::Integer=>out.push(PointerField {
-                    path,offset_bytes:offset,bits:32,target_record:None,
+                    path,offset_bytes:offset,bits:32,target_record:None,boolean:false,
                 }),
                 CheckedRecordFieldType::Byte=>out.push(PointerField {
-                    path,offset_bytes:offset,bits:8,target_record:None,
+                    path,offset_bytes:offset,bits:8,target_record:None,boolean:false,
                 }),
+                CheckedRecordFieldType::Boolean=>out.push(PointerField {
+                    path,offset_bytes:offset,bits:8,target_record:None,boolean:true,
+                }),
+                CheckedRecordFieldType::Array { element, dims }=>{
+                    if !matches!(element.as_ref(), CheckedRecordFieldType::Integer) {
+                        return Err("pointer target record arrays support only INTEGER elements".into());
+                    }
+                    for (suffix,element_offset) in checked_array_leaf_offsets(dims)? {
+                        let leaf_offset=offset.checked_add(element_offset)
+                            .ok_or("pointer target array leaf offset overflow")?;
+                        out.push(PointerField {
+                            path:format!("{path}{suffix}"),
+                            offset_bytes:leaf_offset,
+                            bits:32,
+                            target_record:None,
+                            boolean:false,
+                        });
+                    }
+                }
                 CheckedRecordFieldType::Pointer(target)=>out.push(PointerField {
                     path,offset_bytes:offset,bits:64,target_record:Some(target.clone()),
+                    boolean:false,
                 }),
                 CheckedRecordFieldType::Record(child)=>visit(
                     child,&format!("{path}."),offset,layouts,out)?,
@@ -733,6 +928,9 @@ fn resolve_pointer_access(
         let field=shape.fields.iter().find(|f|f.path==path)
             .ok_or("pointer field is absent from checked record layout")?;
         if cursor==d.sels.len() {
+            if field.boolean {
+                return Err("BOOLEAN pointer record fields require explicit ABI admission".into());
+            }
             return Ok(PointerAccess {
                 root:*root,hops,offset:field.offset_bytes,bits:field.bits,
                 target:field.target_record.clone(),
@@ -773,6 +971,35 @@ fn pointer_value(
 }
 
 type RecordObjects = HashMap<String,(usize,RecordShape)>;
+fn record_array_field(
+    records:&RecordObjects, base:&str, path:&str,
+)->Result<(usize,u32,Vec<u32>),String> {
+    let (object,shape)=records.get(base)
+        .ok_or_else(||format!("unsupported record object {base}"))?;
+    let field=shape.array_fields.iter().find(|field|field.path==path)
+        .ok_or_else(||format!("unsupported record array field {base}.{path}"))?;
+    Ok((*object,field.offset,field.dims.clone()))
+}
+/// Resolve a checked direct record-array designator `record.field[idx,...]`
+/// with one or more field selectors before the final indexed selector.
+fn record_array_selector(d:&syntax::ast::Designator)
+    -> Option<(String,&[OberonExpr])>
+{
+    if d.base.len()!=1 {
+        return None;
+    }
+    let (last,prefix)=d.sels.split_last()?;
+    let syntax::ast::Selector::Index(indices)=last else {return None};
+    if prefix.is_empty() || !prefix.iter().all(|selector|
+        matches!(selector,syntax::ast::Selector::Field(_))) {
+        return None;
+    }
+    let path=prefix.iter().map(|selector|match selector {
+        syntax::ast::Selector::Field(name)=>name.as_str(),
+        _=>unreachable!("guarded field selector"),
+    }).collect::<Vec<_>>().join(".");
+    Some((path,indices))
+}
 fn record_field(records:&RecordObjects, base:&str, field:&str)->Result<Expr,String> {
     let (object,shape)=records.get(base)
         .ok_or_else(||format!("unsupported record object {base}"))?;
@@ -780,9 +1007,15 @@ fn record_field(records:&RecordObjects, base:&str, field:&str)->Result<Expr,Stri
         .ok_or_else(||format!("unsupported record field {base}.{field}"))?;
     if shape.has_byte {
         let (byte_offset,bits)=shape.bytes[offset];
-        Ok(Expr::RecordField {
-            array:*object,byte_offset,bits,
-        })
+        if shape.booleans[offset] {
+            Ok(Expr::BooleanRecordField {
+                array:*object,byte_offset,
+            })
+        } else {
+            Ok(Expr::RecordField {
+                array:*object,byte_offset,bits,
+            })
+        }
     } else {
         Ok(Expr::ArrayElement {
             array:*object,index:Box::new(Expr::Integer(offset as i32).into()),
@@ -799,6 +1032,9 @@ fn record_store(
         },
         Expr::RecordField {array,byte_offset,bits}=>Stmt::AssignRecordField {
             array,byte_offset,bits,value,
+        },
+        Expr::BooleanRecordField {array,byte_offset}=>Stmt::AssignBooleanRecordField {
+            array,byte_offset,value,
         },
         _=>return Err("checked record selector must refer to a scalar field".into()),
     })
@@ -841,7 +1077,7 @@ struct RecordByteRegion {
     array: usize,
     offset: u32,
     size: u32,
-    leaves: Vec<(String,u32,u8)>,
+    leaves: Vec<(String,u32,u8,bool)>,
 }
 fn record_byte_region(
     records:&RecordObjects,root:&str,path:&str,
@@ -850,13 +1086,14 @@ fn record_byte_region(
     let region=shape.regions.iter().find(|r|r.path==path)?;
     let prefix=if path.is_empty() {String::new()} else {format!("{path}.")};
     let mut leaves=Vec::new();
-    for (name,(offset,width)) in shape.fields.iter().zip(&shape.bytes) {
+    for ((name,(offset,width)),boolean) in shape.fields.iter()
+        .zip(&shape.bytes).zip(&shape.booleans) {
         if let Some(relative_name)=name.strip_prefix(&prefix) {
             let relative_offset=offset.checked_sub(region.offset)?;
             if relative_offset.checked_add(u32::from(*width)/8)?>region.size {
                 return None;
             }
-            leaves.push((relative_name.to_string(),relative_offset,*width));
+            leaves.push((relative_name.to_string(),relative_offset,*width,*boolean));
         }
     }
     if leaves.is_empty() || region.offset.checked_add(region.size)?>shape.words*4 {
@@ -990,6 +1227,48 @@ fn checked_array_length(
     }
 }
 
+/// Validated product of fixed-record-array dimensions. Only the checked
+/// INTEGER element subset is admitted, so each element is one four-byte word.
+fn checked_record_array_total(dims:&[u32])->Result<u32,String> {
+    if dims.is_empty() || dims.len()>3 {
+        return Err("record array fields require 1..=3 dimensions".into());
+    }
+    let mut total=1u32;
+    for &dim in dims {
+        if dim==0 {
+            return Err("record array dimensions must be positive".into());
+        }
+        total=total.checked_mul(dim)
+            .ok_or("record array element count overflow")?;
+        if total>1024 {
+            return Err("record array exceeds 1024 elements".into());
+        }
+    }
+    Ok(total)
+}
+
+/// Row-major element suffix and byte offset for every fixed array element.
+/// The field starts at its checked alignment and INTEGER elements are four
+/// bytes with no inter-element padding, so offsets are exact layout proofs.
+fn checked_array_leaf_offsets(dims:&[u32])->Result<Vec<(String,u32)>,String> {
+    let total=checked_record_array_total(dims)?;
+    let mut leaves=Vec::with_capacity(total as usize);
+    for linear in 0..total {
+        let mut rest=linear;
+        let mut indices=vec![0u32;dims.len()];
+        for position in (0..dims.len()).rev() {
+            indices[position]=rest%dims[position];
+            rest/=dims[position];
+        }
+        let suffix=format!("[{}]",indices.iter()
+            .map(u32::to_string).collect::<Vec<_>>().join(","));
+        let offset=linear.checked_mul(4)
+            .ok_or("record array leaf offset overflow")?;
+        leaves.push((suffix,offset));
+    }
+    Ok(leaves)
+}
+
 /// The checked scalar type and passing mode are a single source-of-truth
 /// for local/imported calls. Legacy consumer vectors are projections only.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -1042,6 +1321,9 @@ enum CheckedPlace {
     Scalar(usize),
     Indexed {array:usize,indices:Vec<LocatedExpr>,dims:Vec<u32>},
     RecordLeaf(Expr),
+    RecordArrayElement {
+        array:usize,byte_offset:u32,dims:Vec<u32>,indices:Vec<LocatedExpr>,
+    },
 }
 
 impl CheckedPlace {
@@ -1067,6 +1349,12 @@ impl CheckedPlace {
             Self::RecordLeaf(Expr::RecordField{array,byte_offset,bits:32})=>{
                 Ok(Expr::AddressOfRecordField{array,byte_offset,bits:32})
             }
+            Self::RecordArrayElement {array,byte_offset,dims,indices} if !address=>
+                Ok(Expr::RecordArrayElement {
+                    array,byte_offset,dims,indices,
+                }),
+            Self::RecordArrayElement {..}=>Err(
+                "VAR record actual must select a checked INTEGER leaf".into()),
             Self::RecordLeaf(_)=>Err(
                 "VAR record actual must select a checked INTEGER leaf".into()),
         }
@@ -1112,6 +1400,20 @@ fn lower_checked_place(
             let path=record_selector_path(actual)
                 .ok_or("record place requires a checked field path")?;
             Ok(CheckedPlace::RecordLeaf(record_field(records,root,&path)?))
+        }
+        _selectors if record_array_selector(actual).is_some()=>{
+            let (path,indices)=record_array_selector(actual)
+                .expect("checked array selector");
+            let (array,byte_offset,dims)=record_array_field(records,root,&path)?;
+            if indices.len()!=dims.len() {
+                return Err("record array element requires one index per dimension".into());
+            }
+            let lowered=indices.iter().map(|index|
+                lower_expr(index,names,arrays,records,pointers,functions,constants))
+                .collect::<Result<Vec<_>,_>>()?;
+            Ok(CheckedPlace::RecordArrayElement {
+                array,byte_offset,dims,indices:lowered,
+            })
         }
         _=>Err("unsupported checked source designator place".into()),
     }
@@ -1250,7 +1552,8 @@ fn lower_expr_kind(expr: &OberonExpr, names: &HashMap<&str, usize>,
         }
         ExprKind::Designator(d) if d.base.len()==1 && !d.sels.is_empty() &&
             (d.sels.iter().all(|sel|matches!(sel,syntax::ast::Selector::Field(_))) ||
-             matches!(d.sels.as_slice(),[syntax::ast::Selector::Index(_)]))=>{
+             matches!(d.sels.as_slice(),[syntax::ast::Selector::Index(_)]) ||
+             record_array_selector(d).is_some())=>{
             lower_checked_place(d,names,arrays,records,pointers,functions,constants)?
                 .expression(false)
         }
@@ -1472,6 +1775,23 @@ fn lower_stmts(stmts: &[OberonStmt], names: &HashMap<&str, usize>,
                 }
             }
             StmtKind::Assign { target, value } if target.base.len()==1 &&
+                record_array_selector(target).is_some() => {
+                let (path,indices)=record_array_selector(target)
+                    .expect("checked record array selector");
+                let (array,byte_offset,dims)=record_array_field(records,&target.base[0],&path)?;
+                if indices.len()!=dims.len() {
+                    return Err("record array element assignment requires one index per dimension".into());
+                }
+                let lowered=indices.iter().map(|index|
+                    lower_expr(index,names,arrays,records,pointers,functions,constants))
+                    .collect::<Result<Vec<_>,_>>()?;
+                let value=lower_expr(value,names,arrays,records,pointers,functions,constants)?;
+                out.push(LocatedStmt::new(s.span.lo, Stmt::AssignRecordArrayElement {
+                    array,byte_offset,dims,indices:lowered,value,
+                }));
+                continue;
+            }
+            StmtKind::Assign { target, value } if target.base.len()==1 &&
                 !target.sels.is_empty() &&
                 target.sels.iter().all(|sel|matches!(sel,syntax::ast::Selector::Field(_))) => {
                 if let Some(copies)=lower_record_copy(target,value,records)? {
@@ -1602,6 +1922,15 @@ pub fn lower_module_with_record_objects_and_interfaces(
         return Err(format!("Oberon semantic or syntax error: {d:?}"));
     }
     let module = checked.ok_or("Oberon parser did not produce a module")?;
+    lower_checked_module(module,source_lines,interfaces)
+}
+
+/// Project an already-checked AST without re-parsing or re-checking source.
+fn lower_checked_module(
+    module:syntax::ast::Module,
+    source_lines:syntax::lexer::SourceLines,
+    interfaces:&[Interface],
+)->Result<CheckedRecordProjection,String> {
     let exported_procedures = module.decls.procs.iter()
         .filter(|proc| proc.export)
         .map(|proc| proc.name.clone())
@@ -1670,11 +1999,13 @@ pub fn lower_module_with_record_objects_and_interfaces(
             pointer_types.insert(decl.name.clone(),target);
             continue;
         }
-        let fields = record_fields(&decl.ty,&record_types,&pointer_types)?
+        let fields = record_fields(
+            &decl.ty,&record_types,&pointer_types,&module_constants)?
             .ok_or_else(|| format!("unsupported type declaration: {}", decl.name))?;
         let declaration = format!("{}.{}", module.name, decl.name);
         let nominal = checked_record_layout(
-            &decl.ty,&declaration,&record_nominals,&pointer_types,&mut checked_layouts,
+            &decl.ty,&declaration,&record_nominals,&pointer_types,&module_constants,
+            &mut checked_layouts,
         )?.ok_or("unsupported source-checked record type")?;
         record_nominals.insert(decl.name.clone(), nominal);
         record_types.insert(decl.name.clone(), fields);
@@ -1696,11 +2027,13 @@ pub fn lower_module_with_record_objects_and_interfaces(
             }
             continue;
         }
-        if let Some(fields) = record_fields(&decl.ty,&record_types,&pointer_types)? {
+        if let Some(fields) = record_fields(
+            &decl.ty,&record_types,&pointer_types,&module_constants)? {
             let first = decl.names.first().ok_or("record variable declaration has no names")?;
             let identity = format!("{}.global.{}", module.name, first.0);
             let record = checked_record_layout(
-                &decl.ty,&identity,&record_nominals,&pointer_types,&mut checked_layouts,
+                &decl.ty,&identity,&record_nominals,&pointer_types,&module_constants,
+                &mut checked_layouts,
             )?.ok_or("checked global record identity is missing")?;
             let shape=record_shape(&record,&checked_layouts,&fields)?;
             for (name, exported) in &decl.names {
@@ -1825,11 +2158,13 @@ pub fn lower_module_with_record_objects_and_interfaces(
                 }
                 continue;
             }
-            if let Some(fields) = record_fields(&decl.ty,&record_types,&pointer_types)? {
+            if let Some(fields) = record_fields(
+                &decl.ty,&record_types,&pointer_types,&proc_constants)? {
                 let first = decl.names.first().ok_or("local record declaration has no names")?;
                 let identity = format!("{}.{}.local.{}", module.name, proc.name, first.0);
                 let record = checked_record_layout(
-                    &decl.ty,&identity,&record_nominals,&pointer_types,&mut checked_layouts,
+                    &decl.ty,&identity,&record_nominals,&pointer_types,&proc_constants,
+                    &mut checked_layouts,
                 )?.ok_or("checked local record identity is missing")?;
                 let shape=record_shape(&record,&checked_layouts,&fields)?;
                 for (name, _) in &decl.names {
@@ -2209,7 +2544,7 @@ mod tests {
             END Bad.";
         assert!(lower_module(invalid).is_err());
         let unsupported="MODULE Bad;
-            TYPE R = RECORD a: ARRAY 3 OF INTEGER END;
+            TYPE R = RECORD a: ARRAY 3 OF REAL END;
             VAR r: R; END Bad.";
         assert!(lower_module(unsupported).is_err());
     }

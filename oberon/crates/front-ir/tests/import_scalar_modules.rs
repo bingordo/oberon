@@ -106,6 +106,32 @@ fn transitive_dependency_scan_and_checked_interface_roundtrip() {
 }
 
 #[test]
+fn parse_once_checked_module_matches_source_based_apis() {
+    // One parse supplies dependency discovery for the retained AST.
+    let parsed=oberon_front_ir::parse_oberon_module(CONSUMER).unwrap();
+    assert_eq!(parsed.dependencies(),
+        oberon_front_ir::module_dependencies(CONSUMER).unwrap());
+    let provider_interface=oberon_front_ir::checked_scalar_interface(PROVIDER).unwrap();
+    let checked=parsed.check(std::slice::from_ref(&provider_interface)).unwrap();
+    assert_eq!(checked.scalar_interface().unwrap(),
+        oberon_front_ir::checked_scalar_interface_with_imports(
+            CONSUMER,std::slice::from_ref(&provider_interface)).unwrap());
+    let lowered=checked.lower_with_record_objects_and_interfaces(
+        std::slice::from_ref(&provider_interface)).unwrap();
+    let source_lowered=lower_module_with_record_objects_and_interfaces(
+        CONSUMER,std::slice::from_ref(&provider_interface)).unwrap();
+    assert_eq!(format!("{lowered:?}"),format!("{source_lowered:?}"));
+    // The retained-AST check still fails closed without the import interface.
+    let parsed=oberon_front_ir::parse_oberon_module(CONSUMER).unwrap();
+    assert!(parsed.check(&[]).is_err());
+    // The scalar-interface restrictions also apply to the checked module.
+    let bad=oberon_front_ir::parse_oberon_module(
+        "MODULE Bad; VAR x*:INTEGER; END Bad.").unwrap()
+        .check(&[]).unwrap();
+    assert!(bad.scalar_interface().is_err());
+}
+
+#[test]
 fn dependency_scanner_detects_module_initializer_without_guessing() {
     let source="MODULE Init;
         VAR x:INTEGER;
